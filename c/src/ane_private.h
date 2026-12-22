@@ -47,4 +47,8 @@ extern char g_ane_symbol_index_key;
  * any of the required classes cannot be found. */
 BOOL ane_private_load(void);
 
+/* The file URL for a filesystem path or a "file:" URL string. Returns nil if
+ * `text` is not UTF-8 or names no file; Foundation would throw on either. */
+NSURL* ane_file_url(const char* text);
+
 #endif /* ANE_PRIVATE_H */

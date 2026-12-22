@@ -177,6 +177,29 @@ fn warm_open_produces_same_output_as_cold() {
     );
 }
 
+/// Concurrent cold opens of one program share one compile. They used to compile
+/// it once each, all in the same directory.
+#[test]
+fn concurrent_cold_opens_compile_once() {
+    const THREADS: usize = 6;
+    let fx = Fixture::identity();
+    let opts = OpenOptions::new(fx.mil_path(), fx.weights_path());
+    let start = std::sync::Barrier::new(THREADS);
+    let models: Vec<Model> = std::thread::scope(|scope| {
+        let opens: Vec<_> = (0..THREADS)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    Model::open(&opts).expect("open")
+                })
+            })
+            .collect();
+        opens.into_iter().map(|open| open.join().unwrap()).collect()
+    });
+    let compiled = models.iter().filter(|m| !m.was_cached()).count();
+    assert_eq!(compiled, 1, "{THREADS} opens should share one compile");
+}
+
 /// (3) Cache flag isolation. Open model A (caches), then open a
 /// *different* model B in the same process. B has a different
 /// `hexStringIdentifier`, so its `was_cached()` must be `false` —

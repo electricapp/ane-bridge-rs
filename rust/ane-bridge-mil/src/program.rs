@@ -8,22 +8,20 @@
 //! Constraints this emitter is built around, all of them learned from Apple's
 //! shipped models and from `_ANECompiler`'s behaviour:
 //!
-//! * **fp16 compute only.** An fp32 arithmetic graph is rejected with
-//!   `CompilationFailure`. fp32 is fine at the function boundary as long as it
-//!   is `cast` to fp16 immediately.
+//! * **fp16 compute only.** Any op but `cast` on an fp32 or int32 tensor is
+//!   rejected with `CompilationFailure`, even a `reshape`. fp32 is fine at the
+//!   function boundary as long as it is `cast` immediately.
 //! * **Static shapes only.** Any `?` dimension yields `InvalidMILProgram`.
 //! * **Rank 4 `[N, C, H, W]`.** The framework canonicalizes the I/O schema to
 //!   NCHW regardless of the rank declared here, so a 1-D signal is idiomatically
 //!   carried as `[1, C, 1, W]`.
-//! * **No transcendentals.** There is no `sin`/`cos`/`exp`/`sqrt`. Everything is
-//!   composed from `mul`/`add`/`sub`/`relu`/`real_div`.
 //! * **The graph must be ANE-eligible.** A purely elementwise program can be
 //!   left on the CPU and refused at load, so anchor a graph with a `conv`,
 //!   `linear` or `matmul`.
 //! * **`buildInfo` must stay on one line** — the framework's parser rejects a
 //!   line break inside it.
-//! * The compile cache is keyed on a content hash of the MIL bytes, so each
-//!   program embeds a nonce to avoid colliding with a structurally identical one.
+//! * The compile cache is keyed on a content hash of the MIL text and the
+//!   weights, so a program recompiles exactly when either changes.
 //!
 //! Because [`Val`] carries a static shape, the emitter can price a program
 //! before it is dispatched: see [`Graph::traffic`]. Elementwise ops do not fuse
@@ -33,6 +31,8 @@
 
 use crate::weights::{BlobOffset, BlobWriter};
 use core::fmt::Write as _;
+use core::sync::atomic::{AtomicU64, Ordering};
+use half::f16;
 use std::path::Path;
 
 /// Element type of a MIL tensor.
@@ -59,8 +59,14 @@ impl Dtype {
 }
 
 /// A value in the program: an SSA name plus its static type.
+///
+/// It belongs to the [`Graph`] that made it. SSA names repeat across graphs, so
+/// using it in another one would silently read an unrelated tensor; every op
+/// panics instead.
 #[derive(Clone, Debug)]
 pub struct Val {
+    /// The graph this value belongs to.
+    graph: u64,
     /// SSA name this value is bound to.
     name: String,
     /// Element type.
@@ -104,13 +110,11 @@ impl Val {
 /// Widest convolution kernel the framework compiles. `KW >= 16` fails.
 pub const MAX_CONV_KERNEL: i64 = 15;
 
-/// Required alignment, and minimum, of a tensor's width at the program
-/// boundary.
+/// fp16 elements in the 64-byte unit that rows are padded to.
 ///
-/// Violating it is silent: rows are laid out at the next multiple of 32 while
-/// the schema still reports the requested width, so a `[1, 100, 1, 4082]`
-/// output comes back with a row stride of 4096 and every channel reads from
-/// where the next one begins. [`Graph::input`] and [`Graph::finish`] reject it.
+/// Any width works. One that is a multiple of this makes a boundary tensor
+/// dense in its surface, so a zero-copy buffer needs no per-row strides; for
+/// any other, follow `ane_bridge::TensorLayout`.
 pub const WIDTH_ALIGN: i64 = 32;
 
 /// Explicit padding for a convolution, in `[top, bottom, left, right]` order.
@@ -232,7 +236,9 @@ impl Traffic {
 
 /// A MIL program under construction.
 pub struct Graph {
-    /// Nonce mixed into `buildInfo` so the compile cache key is unique.
+    /// Tells this graph's values from those of any other in the process.
+    id: u64,
+    /// Caller's tag, written to `buildInfo` and so part of the cache key.
     nonce: String,
     /// Declared function parameters, in order.
     params: Vec<Val>,
@@ -332,15 +338,6 @@ fn check_conv(x: &Val, weight: &Val, opts: ConvOpts) -> ([i64; 4], [i64; 4]) {
     let w_dims = nchw("conv: weight", weight);
     let [_, c_in, _, _] = x_dims;
     let [c_out, w_in, _, kw] = w_dims;
-    assert_eq!(
-        x.dtype, weight.dtype,
-        "conv: input is {:?} but weight is {:?}",
-        x.dtype, weight.dtype
-    );
-    assert!(
-        x.dtype != Dtype::Fp32,
-        "conv: the ANE computes in fp16 only; cast at the boundary"
-    );
     assert!(
         opts.groups > 0,
         "conv: groups must be positive, got {}",
@@ -414,8 +411,8 @@ fn mat_dims<'val>(what: &str, v: &'val Val) -> (&'val [i64], [i64; 2]) {
 /// Output extent of a convolution along one axis.
 ///
 /// The kernel's dilated span is subtracted from the padded input, and what is
-/// left is stepped over by `stride`. A non-positive `stride` yields 1, which
-/// [`Graph::conv`] then rejects as a degenerate output.
+/// left is stepped over by `stride`. A kernel that does not fit even once gives
+/// 0, which [`Graph::conv`] rejects.
 fn conv_extent(
     extent: i64,
     pad_lo: i64,
@@ -427,13 +424,15 @@ fn conv_extent(
     let span = dilation
         .saturating_mul(kernel.saturating_sub(1))
         .saturating_add(1);
-    extent
+    let room = extent
         .saturating_add(pad_lo)
         .saturating_add(pad_hi)
-        .saturating_sub(span)
-        .checked_div(stride)
-        .unwrap_or(0)
-        .saturating_add(1)
+        .saturating_sub(span);
+    // Checked before dividing: -11 / 16 rounds to 0, not below it.
+    if room < 0 {
+        return 0;
+    }
+    room.checked_div(stride).unwrap_or(0).saturating_add(1)
 }
 
 /// Resolve a MIL axis index, where a negative counts back from the end.
@@ -489,9 +488,9 @@ impl<'val> Norm<'val> {
     fn check(&self, x: &Val) {
         assert!(!self.axes.is_empty(), "layer_norm: needs at least one axis");
         assert!(
-            self.epsilon > 0.0,
-            "layer_norm: epsilon {} must be positive, or the reciprocal square \
-             root of a zero variance is infinite",
+            f16::from_f32(self.epsilon) > f16::ZERO,
+            "layer_norm: epsilon {} must be positive after rounding to fp16, or \
+             the reciprocal square root of a zero variance is infinite",
             self.epsilon
         );
         let mut extents: Vec<i64> = Vec::with_capacity(self.axes.len());
@@ -509,44 +508,23 @@ impl<'val> Norm<'val> {
                  {:?} of {:?} needs {extents:?}",
                 v.name, v.shape, self.axes, x.shape
             );
-            assert_eq!(
-                v.dtype, x.dtype,
-                "layer_norm: {what} is {:?} but x is {:?}; MIL does not promote",
-                v.dtype, x.dtype
-            );
         }
     }
-}
-
-/// Panic unless `shape`'s last dimension satisfies [`WIDTH_ALIGN`].
-fn assert_width_aligned(what: &str, name: &str, shape: &[i64]) {
-    let w = shape.last().copied().unwrap_or(0);
-    assert!(
-        w >= WIDTH_ALIGN && w.checked_rem(WIDTH_ALIGN) == Some(0),
-        "{what} {name:?}: width {w} must be a positive multiple of \
-         {WIDTH_ALIGN}, or the rows come back mis-strided"
-    );
 }
 
 impl Graph {
     /// Start an empty program.
     ///
-    /// `nonce` must be unique per distinct program: `aned` keys its compile
-    /// cache on a content hash of the MIL bytes, so two structurally identical
-    /// programs that mean different things would otherwise collide and the
-    /// second would silently run the first's lowering.
-    ///
-    /// # Panics
-    /// Panics if `nonce` is empty, which would defeat the point.
+    /// `nonce` is written into the program, where it does one thing: it is part
+    /// of the key `aned` caches compiled programs under. Use a fixed string.
+    /// The MIL and the weights are part of that key too, so different programs
+    /// never collide, and a nonce that changes per run recompiles every time.
     #[must_use]
     pub fn new<N: Into<String>>(nonce: N) -> Self {
-        let text: String = nonce.into();
-        assert!(
-            !text.is_empty(),
-            "Graph::new: the cache-busting nonce cannot be empty"
-        );
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         Self {
-            nonce: text,
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            nonce: nonce.into(),
             params: Vec::new(),
             stmts: Vec::new(),
             ops: Vec::new(),
@@ -572,6 +550,41 @@ impl Graph {
             if self.taken.insert(name.clone()) {
                 return name;
             }
+        }
+    }
+
+    /// A new value of this graph, under a minted name.
+    fn mint(&mut self, prefix: &str, dtype: Dtype, shape: Vec<i64>) -> Val {
+        Val {
+            graph: self.id,
+            name: self.fresh(prefix),
+            dtype,
+            shape,
+        }
+    }
+
+    /// Panic unless this graph made every one of `vals`.
+    fn check_owned(&self, op: &str, vals: &[&Val]) {
+        for v in vals {
+            assert!(
+                v.graph == self.id,
+                "{op}: {:?} belongs to another graph",
+                v.name
+            );
+        }
+    }
+
+    /// Panic unless every operand is an fp16 value of this graph, which is all
+    /// that any op other than `cast` can take.
+    fn check_operands(&self, op: &str, operands: &[&Val]) {
+        self.check_owned(op, operands);
+        for v in operands {
+            assert!(
+                v.dtype == Dtype::Fp16,
+                "{op}: {:?} is {:?}, but the ANE computes in fp16 only; insert a cast",
+                v.name,
+                v.dtype
+            );
         }
     }
 
@@ -650,8 +663,8 @@ impl Graph {
     ///
     /// # Panics
     /// Panics if `name` is not a bare identifier, collides with a name already
-    /// in the program, or if `shape` has a non-positive dimension. A dynamic
-    /// dimension is not expressible: the framework rejects the program.
+    /// in the program, or if `shape` is empty or has a non-positive dimension. A
+    /// dynamic dimension is not expressible: the framework rejects the program.
     pub fn input(&mut self, name: &str, dtype: Dtype, shape: &[i64]) -> Val {
         assert!(is_ident(name), "input: {name:?} is not a MIL identifier");
         assert!(
@@ -659,11 +672,11 @@ impl Graph {
             "input: {name:?} already names a value in this program"
         );
         assert!(
-            shape.iter().all(|&d| d > 0),
+            !shape.is_empty() && shape.iter().all(|&d| d > 0),
             "input {name:?}: every dimension must be static and positive, got {shape:?}"
         );
-        assert_width_aligned("input", name, shape);
         let v = Val {
+            graph: self.id,
             name: name.to_owned(),
             dtype,
             shape: shape.to_vec(),
@@ -699,11 +712,8 @@ impl Graph {
         reads: &[&Val],
         emit: F,
     ) -> Val {
-        let out = Val {
-            name: self.fresh(prefix),
-            dtype,
-            shape: shape.to_vec(),
-        };
+        self.check_owned(prefix, reads);
+        let out = self.mint(prefix, dtype, shape.to_vec());
         self.stmts.push(emit(&out.name));
         self.note(&out, reads);
         out
@@ -789,12 +799,20 @@ impl Graph {
     }
 
     /// A scalar fp16 constant, usable as a broadcast operand.
+    ///
+    /// # Panics
+    /// Panics if `value` is not finite in fp16, whose largest value is 65504.
     pub fn scalar_fp16(&mut self, value: f32) -> Val {
+        assert!(
+            f16::from_f32(value).is_finite(),
+            "scalar_fp16: {value} is not finite in fp16"
+        );
         let n = self.fresh("k");
         self.stmts.push(format!(
             "fp16 {n} = const()[name = string(\"{n}\"), val = fp16({value:?})];"
         ));
         let v = Val {
+            graph: self.id,
             name: n,
             dtype: Dtype::Fp16,
             shape: vec![],
@@ -809,7 +827,8 @@ impl Graph {
     /// elements.
     ///
     /// # Panics
-    /// Panics if `data`'s length does not match `shape`.
+    /// Panics if `data`'s length does not match `shape`, or if a finite element
+    /// is too large for fp16.
     pub fn weight_fp16(&mut self, shape: &[i64], data: &[f32]) -> Val {
         let expect = usize::try_from(shape.iter().product::<i64>()).unwrap_or(usize::MAX);
         assert_eq!(
@@ -825,6 +844,7 @@ impl Graph {
             "{ty} {n} = const()[name = string(\"{n}\"), val = {ty}(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64({off})))];"
         ));
         let v = Val {
+            graph: self.id,
             name: n,
             dtype: Dtype::Fp16,
             shape: shape.to_vec(),
@@ -837,12 +857,9 @@ impl Graph {
 
     /// `cast(x, dtype)` — the only legal way across the fp32/fp16 boundary.
     pub fn cast(&mut self, x: &Val, dtype: Dtype) -> Val {
+        self.check_owned("cast", &[x]);
         let d = self.const_str(dtype.mil());
-        let out = Val {
-            name: self.fresh("cast"),
-            dtype,
-            shape: x.shape.clone(),
-        };
+        let out = self.mint("cast", dtype, x.shape.clone());
         self.stmts.push(format!(
             "{} {} = cast(dtype = {d}, x = {})[name = string(\"{}\")];",
             out.ty(),
@@ -855,27 +872,10 @@ impl Graph {
     }
 
     /// Elementwise binary op with numpy-style broadcasting.
-    ///
-    /// MIL has no implicit numeric promotion: mixing an fp32 operand with an
-    /// fp16 one is a type error at parse time, not a silent widening, so the
-    /// mismatch is caught here instead of as an `InvalidMILProgram` with no
-    /// indication of which statement caused it.
     fn binary(&mut self, op: &str, x: &Val, y: &Val) -> Val {
-        assert_eq!(
-            x.dtype, y.dtype,
-            "{op}: operand types {:?} and {:?} disagree; insert a cast",
-            x.dtype, y.dtype
-        );
-        assert!(
-            x.dtype != Dtype::Fp32,
-            "{op}: the ANE computes in fp16 only; cast at the boundary"
-        );
+        self.check_operands(op, &[x, y]);
         let shape = broadcast(op, &x.shape, &y.shape);
-        let out = Val {
-            name: self.fresh(op),
-            dtype: x.dtype,
-            shape,
-        };
+        let out = self.mint(op, x.dtype, shape);
         self.stmts.push(format!(
             "{} {} = {op}(x = {}, y = {})[name = string(\"{}\")];",
             out.ty(),
@@ -910,11 +910,8 @@ impl Graph {
 
     /// Elementwise unary op preserving shape.
     fn unary(&mut self, op: &str, x: &Val) -> Val {
-        let out = Val {
-            name: self.fresh(op),
-            dtype: x.dtype,
-            shape: x.shape.clone(),
-        };
+        self.check_operands(op, &[x]);
+        let out = self.mint(op, x.dtype, x.shape.clone());
         self.stmts.push(format!(
             "{} {} = {op}(x = {})[name = string(\"{}\")];",
             out.ty(),
@@ -954,13 +951,10 @@ impl Graph {
     /// # Panics
     /// Panics if `axis` is outside `x`'s rank.
     pub fn softmax(&mut self, x: &Val, axis: i64) -> Val {
+        self.check_operands("softmax", &[x]);
         axis_index("softmax", &x.shape, axis);
         let a = self.const_i32(axis);
-        let out = Val {
-            name: self.fresh("sm"),
-            dtype: x.dtype,
-            shape: x.shape.clone(),
-        };
+        let out = self.mint("sm", x.dtype, x.shape.clone());
         self.stmts.push(format!(
             "{} {} = softmax(axis = {a}, x = {})[name = string(\"{}\")];",
             out.ty(),
@@ -979,14 +973,11 @@ impl Graph {
     /// not shaped like the extents of those axes, if either has a dtype other
     /// than `x`'s, or if `epsilon` is not positive.
     pub fn layer_norm(&mut self, x: &Val, norm: Norm<'_>) -> Val {
+        self.check_operands("layer_norm", &[x, norm.gamma, norm.beta]);
         norm.check(x);
         let axes = self.const_i32_vec(norm.axes);
         let eps = self.const_scalar(x.dtype, norm.epsilon);
-        let out = Val {
-            name: self.fresh("ln"),
-            dtype: x.dtype,
-            shape: x.shape.clone(),
-        };
+        let out = self.mint("ln", x.dtype, x.shape.clone());
         self.stmts.push(format!(
             "{} {} = layer_norm(axes = {axes}, beta = {}, epsilon = {eps}, gamma = {}, x = {})[name = string(\"{}\")];",
             out.ty(),
@@ -1016,12 +1007,14 @@ impl Graph {
     /// # Panics
     /// Panics if `name` is not a bare MIL identifier, or is already taken.
     pub fn rename(&mut self, name: &str, x: &Val) -> Val {
+        self.check_operands("rename", &[x]);
         assert!(is_ident(name), "rename: {name:?} is not a MIL identifier");
         assert!(
             self.taken.insert(name.to_owned()),
             "rename: {name:?} already names a value in this program"
         );
         let out = Val {
+            graph: self.id,
             name: name.to_owned(),
             dtype: x.dtype,
             shape: x.shape.clone(),
@@ -1035,22 +1028,14 @@ impl Graph {
         out
     }
 
-    /// `maximum(x, y)`, composed as `y + relu(x - y)`.
-    ///
-    /// MIL has a `maximum` op but it does not appear in any ANE-verified model,
-    /// whereas `relu`, `add` and `sub` all do. Building it this way keeps the
-    /// graph inside the proven op set.
+    /// `maximum(x, y)`.
     pub fn max(&mut self, x: &Val, y: &Val) -> Val {
-        let d = self.sub(x, y);
-        let r = self.relu(&d);
-        self.add(y, &r)
+        self.binary("maximum", x, y)
     }
 
-    /// `minimum(x, y)`, composed as `x - relu(x - y)`.
+    /// `minimum(x, y)`.
     pub fn min(&mut self, x: &Val, y: &Val) -> Val {
-        let d = self.sub(x, y);
-        let r = self.relu(&d);
-        self.sub(x, &r)
+        self.binary("minimum", x, y)
     }
 
     /// `conv(x, weight, bias)` over `[N, C, H, W]`.
@@ -1064,6 +1049,8 @@ impl Graph {
     /// `C_in / groups`, if `bias` is not `[C_out]`, or if the geometry produces
     /// an empty output.
     pub fn conv(&mut self, x: &Val, weight: &Val, bias: Option<&Val>, opts: ConvOpts) -> Val {
+        let operands: Vec<&Val> = [x, weight].into_iter().chain(bias).collect();
+        self.check_operands("conv", &operands);
         let ([n, _, h, w], [c_out, _, kh, kw]) = check_conv(x, weight, opts);
         if let Some(b) = bias {
             assert_eq!(
@@ -1093,11 +1080,7 @@ impl Graph {
         });
         let strides = self.const_i32_vec(&opts.strides);
 
-        let out = Val {
-            name: self.fresh("conv"),
-            dtype: Dtype::Fp16,
-            shape: vec![n, c_out, h_out, w_out],
-        };
+        let out = self.mint("conv", Dtype::Fp16, vec![n, c_out, h_out, w_out]);
         let bias_arg = bias.map_or(String::new(), |b| format!("bias = {}, ", b.name));
         self.stmts.push(format!(
             "{} {} = conv({bias_arg}dilations = {dil}, groups = {grp}, pad = {padv}, pad_type = {pad_type}, strides = {strides}, weight = {}, x = {})[name = string(\"{}\")];",
@@ -1107,11 +1090,7 @@ impl Graph {
             x.name,
             out.name
         ));
-        let reads: Vec<&Val> = core::iter::once(x)
-            .chain(core::iter::once(weight))
-            .chain(bias)
-            .collect();
-        self.note(&out, &reads);
+        self.note(&out, &operands);
         out
     }
 
@@ -1127,11 +1106,7 @@ impl Graph {
     /// broadcast, or if the inner dimensions do not match after the requested
     /// transposes.
     pub fn matmul(&mut self, x: &Val, y: &Val, transpose_x: bool, transpose_y: bool) -> Val {
-        assert_eq!(
-            x.dtype, y.dtype,
-            "matmul: operand types {:?} and {:?} disagree",
-            x.dtype, y.dtype
-        );
+        self.check_operands("matmul", &[x, y]);
         let (x_batch, [x_rows, x_cols]) = mat_dims("matmul: x", x);
         let (y_batch, [y_rows, y_cols]) = mat_dims("matmul: y", y);
 
@@ -1161,11 +1136,7 @@ impl Graph {
 
         let tx = self.const_bool(transpose_x);
         let ty = self.const_bool(transpose_y);
-        let out = Val {
-            name: self.fresh("mm"),
-            dtype: Dtype::Fp16,
-            shape,
-        };
+        let out = self.mint("mm", Dtype::Fp16, shape);
         self.stmts.push(format!(
             "{} {} = matmul(transpose_x = {tx}, transpose_y = {ty}, x = {}, y = {})[name = string(\"{}\")];",
             out.ty(),
@@ -1185,6 +1156,7 @@ impl Graph {
     /// is deliberately not supported, since a static shape is knowable here and
     /// tracking it is the whole point — or if it changes the element count.
     pub fn reshape(&mut self, x: &Val, shape: &[i64]) -> Val {
+        self.check_operands("reshape", &[x]);
         assert!(
             shape.iter().all(|&d| d > 0),
             "reshape: every dimension must be positive and static, got {shape:?}"
@@ -1197,11 +1169,7 @@ impl Graph {
             x.shape
         );
         let s = self.const_i32_vec(shape);
-        let out = Val {
-            name: self.fresh("rs"),
-            dtype: x.dtype,
-            shape: shape.to_vec(),
-        };
+        let out = self.mint("rs", x.dtype, shape.to_vec());
         self.stmts.push(format!(
             "{} {} = reshape(shape = {s}, x = {})[name = string(\"{}\")];",
             out.ty(),
@@ -1218,6 +1186,7 @@ impl Graph {
     /// # Panics
     /// Panics unless `perm` is a genuine permutation of `x`'s axes.
     pub fn transpose(&mut self, x: &Val, perm: &[i64]) -> Val {
+        self.check_operands("transpose", &[x]);
         assert_eq!(
             perm.len(),
             x.shape.len(),
@@ -1241,11 +1210,7 @@ impl Graph {
             .filter_map(|a| x.shape.get(a).copied())
             .collect();
         let p = self.const_i32_vec(perm);
-        let out = Val {
-            name: self.fresh("tp"),
-            dtype: x.dtype,
-            shape,
-        };
+        let out = self.mint("tp", x.dtype, shape);
         self.stmts.push(format!(
             "{} {} = transpose(perm = {p}, x = {})[name = string(\"{}\")];",
             out.ty(),
@@ -1266,6 +1231,10 @@ impl Graph {
     /// Panics if the operands disagree in rank, dtype, or in any dimension
     /// other than `axis`, or if `axis` is out of range.
     pub fn concat(&mut self, first: &Val, rest: &[&Val], axis: i64) -> Val {
+        let operands: Vec<&Val> = core::iter::once(first)
+            .chain(rest.iter().copied())
+            .collect();
+        self.check_operands("concat", &operands);
         let rank = first.shape.len();
         // A negative axis counts from the end. Anything that does not land in
         // `0..rank` — including one that does not survive the conversion —
@@ -1297,11 +1266,6 @@ impl Graph {
                 i,
                 v.shape.len()
             );
-            assert_eq!(
-                v.dtype, first.dtype,
-                "concat: operand {} is {:?} but operand 0 is {:?}",
-                i, v.dtype, first.dtype
-            );
             for (d, (&a, &b)) in first.shape.iter().zip(&v.shape).enumerate() {
                 if d == ax {
                     cat = cat.saturating_add(b);
@@ -1324,14 +1288,7 @@ impl Graph {
 
         let axis_c = self.const_i32(axis);
         let interleave = self.const_bool(false);
-        let out = Val {
-            name: self.fresh("cat"),
-            dtype: first.dtype,
-            shape,
-        };
-        let operands: Vec<&Val> = core::iter::once(first)
-            .chain(rest.iter().copied())
-            .collect();
+        let out = self.mint("cat", first.dtype, shape);
         let list = operands
             .iter()
             .map(|v| v.name.as_str())
@@ -1353,6 +1310,7 @@ impl Graph {
     /// Panics if the bounds are not the input's rank, run outside it, or
     /// describe an empty result.
     pub fn slice(&mut self, x: &Val, begin: &[i64], end: &[i64]) -> Val {
+        self.check_operands("slice", &[x]);
         assert_eq!(
             begin.len(),
             x.shape.len(),
@@ -1381,11 +1339,7 @@ impl Graph {
             vec!["false"; rank].join(", ")
         ));
 
-        let out = Val {
-            name: self.fresh("sl"),
-            dtype: x.dtype,
-            shape,
-        };
+        let out = self.mint("sl", x.dtype, shape);
         self.stmts.push(format!(
             "{} {} = slice_by_index(begin = {b}, begin_mask = {mask}, end = {e}, end_mask = {mask}, squeeze_mask = {mask}, stride = {stride}, x = {})[name = string(\"{}\")];",
             out.ty(),
@@ -1405,9 +1359,9 @@ impl Graph {
     /// Serialize the program to MIL text plus its weights blob.
     ///
     /// # Panics
-    /// Panics if `outputs` is empty or names the same value twice — the
-    /// framework would hand back two ports with one name, and ports are
-    /// resolved by name.
+    /// Panics if `outputs` is empty, has a scalar or a value of another graph,
+    /// or names the same value twice — the framework would hand back two ports
+    /// with one name, and ports are resolved by name.
     #[must_use]
     pub fn finish(&self, outputs: &[&Val]) -> (String, Vec<u8>) {
         assert!(
@@ -1420,8 +1374,13 @@ impl Graph {
                 "finish: {:?} is listed as an output twice",
                 a.name
             );
-            assert_width_aligned("finish: output", &a.name, &a.shape);
+            assert!(
+                !a.shape.is_empty(),
+                "finish: output {:?} is a scalar",
+                a.name
+            );
         }
+        self.check_owned("finish", outputs);
         self.assert_no_dead_ops(outputs);
 
         // The framework's MIL parser rejects a line break inside buildInfo, so
@@ -1517,11 +1476,6 @@ fn broadcast(op: &str, a: &[i64], b: &[i64]) -> Vec<i64> {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::inline_modules,
-    reason = "these tests cover private helpers, which only a module inside the \
-              file can reach"
-)]
 mod tests {
     #![allow(
         clippy::unwrap_used,
@@ -1637,21 +1591,18 @@ mod tests {
         assert_eq!(transposed.shape(), &[1, 1, 16, 64]);
     }
 
-    /// `max`/`min` lower to relu arithmetic, which stays inside the op set that
-    /// is proven to compile on the ANE.
+    /// `max` is the native op. Composing it from relu loses the smaller operand
+    /// to fp16 rounding: `min(1000, 0.001)` came out as 0.
     #[test]
-    fn minmax_lowers_to_relu() {
+    fn max_is_a_single_op() {
         let mut g = Graph::new("test-5");
         let a = g.input("a", Dtype::Fp16, &[1, 1, 1, 32]);
         let b = g.input("b", Dtype::Fp16, &[1, 1, 1, 32]);
         let m = g.max(&a, &b);
         let (mil, _) = g.finish(&[&m]);
 
-        assert!(mil.contains("relu("), "{mil}");
-        assert!(
-            !mil.contains("maximum("),
-            "must not emit an unverified op: {mil}"
-        );
+        assert!(mil.contains("maximum(x = a, y = b)"), "{mil}");
+        assert_eq!(g.traffic().ops, 1, "one op, not a sub, a relu and an add");
     }
 
     /// A quote in a caller-supplied string must not be able to close the MIL
@@ -1767,23 +1718,91 @@ mod tests {
         drop(g.add(&a, &a));
     }
 
-    /// An unaligned input width runs and returns mis-strided rows, so it is
-    /// refused where the shape is still traceable to a caller.
+    /// The bridge pads rows itself, so a width off the 32 grid is ordinary.
     #[test]
-    #[should_panic(expected = "multiple of 32")]
-    fn input_rejects_an_unaligned_width() {
+    fn unaligned_widths_are_allowed() {
         let mut g = Graph::new("test-w1");
-        drop(g.input("x", Dtype::Fp16, &[1, 4, 1, 4082]));
+        let x = g.input("x", Dtype::Fp16, &[1, 4, 1, 50]);
+        let y = g.slice(&x, &[0, 0, 0, 0], &[1, 4, 1, 1]);
+        let (mil, _) = g.finish(&[&y]);
+        assert!(mil.contains("tensor<fp16, [1, 4, 1, 50]> x"), "{mil}");
     }
 
-    /// The same for an output, which is where the mis-striding is observed.
+    /// Both graphs name their first tanh `tanh_0`, so without the check this
+    /// would compile and read a tensor of the wrong shape.
     #[test]
-    #[should_panic(expected = "multiple of 32")]
-    fn finish_rejects_an_unaligned_output() {
-        let mut g = Graph::new("test-w2");
-        let x = g.input("x", Dtype::Fp16, &[1, 4, 1, 64]);
-        let y = g.slice(&x, &[0, 0, 0, 0], &[1, 4, 1, 48]);
-        drop(g.finish(&[&y]));
+    #[should_panic(expected = "belongs to another graph")]
+    fn a_value_from_another_graph_is_refused() {
+        let mut one = Graph::new("one");
+        let x = one.input("x", Dtype::Fp16, &[1, 1, 1, 64]);
+        let foreign = one.tanh(&x);
+        let mut two = Graph::new("two");
+        let z = two.input("x", Dtype::Fp16, &[1, 1, 1, 32]);
+        drop(two.tanh(&z));
+        drop(two.relu(&foreign));
+    }
+
+    /// Every op but `cast` fails to compile on fp32, `reshape` included.
+    #[test]
+    fn only_cast_takes_fp32() {
+        type Op = fn(&mut Graph, &Val) -> Val;
+        let ops: [(&str, Op); 7] = [
+            ("relu", |g, x| g.relu(x)),
+            ("softmax", |g, x| g.softmax(x, -1)),
+            ("matmul", |g, x| g.matmul(x, x, false, false)),
+            ("reshape", |g, x| g.reshape(x, &[1, 1, 1024, 1])),
+            ("transpose", |g, x| g.transpose(x, &[0, 1, 3, 2])),
+            ("concat", |g, x| g.concat(x, &[x], 1)),
+            ("rename", |g, x| g.rename("y", x)),
+        ];
+        for (name, op) in ops {
+            let refused = std::panic::catch_unwind(|| {
+                let mut g = Graph::new(name);
+                let x = g.input("x", Dtype::Fp32, &[1, 1, 32, 32]);
+                op(&mut g, &x)
+            });
+            assert!(refused.is_err(), "{name} accepted an fp32 operand");
+        }
+        let mut g = Graph::new("cast");
+        let x = g.input("x", Dtype::Fp32, &[1, 1, 32, 32]);
+        assert_eq!(g.cast(&x, Dtype::Fp16).dtype(), Dtype::Fp16);
+    }
+
+    /// The dilated kernel spans 43 of 32 elements. Dividing the shortfall by
+    /// the stride rounds to zero, which used to pass as one output.
+    #[test]
+    #[should_panic(expected = "degenerate output")]
+    fn conv_rejects_a_kernel_larger_than_its_input() {
+        let mut g = Graph::new("test-span");
+        let x = g.input("x", Dtype::Fp16, &[1, 4, 1, 32]);
+        let w = g.weight_fp16(&[4, 1, 1, 15], &[0.0; 60]);
+        let opts = ConvOpts {
+            strides: [1, 16],
+            dilations: [1, 3],
+            groups: 4,
+            ..ConvOpts::default()
+        };
+        drop(g.conv(&x, &w, None, opts));
+    }
+
+    /// 1e-12 is positive as an f32 and zero as the fp16 the program holds.
+    #[test]
+    #[should_panic(expected = "must be positive after rounding")]
+    fn layer_norm_rejects_an_epsilon_that_rounds_to_zero() {
+        let mut g = Graph::new("test-ln-tiny");
+        let x = g.input("x", Dtype::Fp16, &[1, 1, 1, 32]);
+        let one = g.weight_fp16(&[1], &[1.0]);
+        let norm = Norm {
+            epsilon: 1e-12,
+            ..Norm::channels(&one, &one)
+        };
+        drop(g.layer_norm(&x, norm));
+    }
+
+    #[test]
+    #[should_panic(expected = "not finite in fp16")]
+    fn scalar_rejects_a_value_beyond_fp16() {
+        drop(Graph::new("test-big").scalar_fp16(1e6));
     }
 
     /// A kernel of 16 or more taps fails to compile, with no line number.

@@ -85,7 +85,7 @@ use std::ffi::c_void;
 use std::process::ExitCode;
 use std::ptr::NonNull;
 
-use ane_bridge::{BufferAccess, Model, OpenOptions, QoS, SharedEvents, sys};
+use ane_bridge::{Model, OpenOptions, QoS, SharedEvents, sys};
 
 use objc2::rc::Retained;
 use objc2_core_foundation::{
@@ -256,7 +256,7 @@ fn main() -> ExitCode {
     let mut mismatches = 0usize;
     let mut max_abs_err = 0.0f32;
     out_buf
-        .with_locked(BufferAccess::Read, |bytes| {
+        .with_read(|bytes| {
             let floats: &[f32] = unsafe {
                 core::slice::from_raw_parts(bytes.as_ptr().cast::<f32>(), bytes.len() / 4)
             };

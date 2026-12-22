@@ -77,15 +77,37 @@ size_t ane_dtype_size(AneDtype dt);
  * Tensor spec
  * ===================================================================== */
 
-/* Caller-supplied schema for one tensor. The library copies all fields
- * out at ane_model_open() time; the caller's memory does not need to
- * outlive the open call. Rank is the number of dimensions; shape[i] is
- * the extent along axis i. Static shapes only (no dynamic axes). */
+/* How a tensor is laid out inside its IOSurface, as the ANE compiler
+ * reports it. Element (n, d, c, h, w) starts at byte
+ *
+ *   n * batch_stride + d * depth_stride + (c / interleave) * plane_stride +
+ *   h * row_stride + (w * interleave + c % interleave) * ane_dtype_size(dtype)
+ *
+ * The compiler pads every row to 64 bytes, so the surface is larger than
+ * the dense tensor unless a row already is a multiple of 64 bytes.
+ *
+ * `interleave` is 1 for a tensor. For a MIL pixel_buffer it is the number of
+ * channels stored side by side in each pixel, e.g. 4 for BGRA. */
+typedef struct AneTensorLayout {
+    size_t row_stride;
+    size_t plane_stride;
+    size_t depth_stride;
+    size_t batch_stride;
+    size_t interleave;
+    size_t surface_nbytes; /* the size a bound buffer must have */
+} AneTensorLayout;
+
+/* Schema of one tensor, derived from the loaded model and owned by it.
+ * `shape` is [N, C, H, W], or [N, D, C, H, W] when the depth D exceeds 1:
+ * slowest-varying axis first, matching the dense byte order. The exception is
+ * a pixel buffer (layout.interleave > 1), whose dense bytes are its pixels, row
+ * by row: the channels of one pixel are adjacent. */
 typedef struct AneTensorSpec {
     const char* name; /* informational; may be NULL */
     AneDtype dtype;
     int32_t rank;
     const int64_t* shape;
+    AneTensorLayout layout;
 } AneTensorSpec;
 
 /* =====================================================================
@@ -110,7 +132,8 @@ typedef struct AneModelOpenOptions {
     /* Path to a MIL text file. Required. */
     const char* mil_path;
     /* Path to a single weights blob referenced from MIL as
-     * @model_path/weights/weight.bin. Required. */
+     * @model_path/weights/weight.bin. Required. The file is memory-mapped:
+     * do not modify it while ane_model_open is running. */
     const char* weights_path;
     /* QoS used during compile + load. 0 → ANE_QOS_DEFAULT. */
     AneQoS compile_qos;
@@ -126,7 +149,9 @@ int32_t ane_model_num_outputs(const AneModel* model);
 const AneTensorSpec* ane_model_input_spec(const AneModel* model, int32_t idx);
 const AneTensorSpec* ane_model_output_spec(const AneModel* model, int32_t idx);
 
-/* Convenience: byte size of input/output idx (= product of shape * dtype_size). */
+/* Dense byte size of input/output idx (= product of shape * dtype_size):
+ * what set_input_bytes / get_output_bytes take. A bound buffer needs
+ * `layout.surface_nbytes` instead, which includes the row padding. */
 size_t ane_model_input_nbytes(const AneModel* model, int32_t idx);
 size_t ane_model_output_nbytes(const AneModel* model, int32_t idx);
 
@@ -147,7 +172,8 @@ typedef struct AneBuffer AneBuffer;
  * across requests and reused; lock/unlock for CPU access. */
 AneStatus ane_buffer_create(size_t nbytes, AneBuffer** out);
 
-/* Convenience: create a buffer sized for input/output idx of model. */
+/* Convenience: create a buffer of `layout.surface_nbytes` for input/output
+ * idx of model. Fill and read it using the strides in that layout. */
 AneStatus ane_buffer_create_for_input(const AneModel* model, int32_t idx, AneBuffer** out);
 AneStatus ane_buffer_create_for_output(const AneModel* model, int32_t idx, AneBuffer** out);
 
@@ -194,20 +220,24 @@ void ane_request_release(AneRequest* req);
 AneStatus ane_request_bind_input(AneRequest* req, int32_t idx, AneBuffer* buf);
 AneStatus ane_request_bind_output(AneRequest* req, int32_t idx, AneBuffer* buf);
 
-/* Fast path: library owns an internal IOSurface for input idx; the bytes
- * are memcpy'd in on each call. nbytes must equal the schema's byte size.
- * Convenient but adds a copy; use bind_* for hot loops. */
+/* Fast path: library owns an internal IOSurface for input idx; the dense
+ * bytes are copied in on each call, adding any row padding the ANE needs.
+ * nbytes must equal the schema's dense byte size. Convenient but adds a
+ * copy; use bind_* for hot loops. */
 AneStatus ane_request_set_input_bytes(AneRequest* req, int32_t idx, const void* data,
                                       size_t nbytes);
 
-/* Fast path output read. Valid only after the request has completed. */
+/* Fast path output read, as dense bytes. Returns ANE_ERR_NOT_DONE if no eval
+ * has finished yet, or the eval's own error if the last one failed: it never
+ * hands back bytes that a successful eval did not write. */
 AneStatus ane_request_get_output_bytes(AneRequest* req, int32_t idx, void* data, size_t nbytes);
 
 /* Submit asynchronously. Non-blocking. Returns ANE_OK on enqueue, or
  * ANE_ERR_BUSY if a prior submit on this request hasn't completed yet. */
 AneStatus ane_request_submit(AneRequest* req, AneQoS qos);
 
-/* Block until the in-flight submission completes.
+/* Block until the in-flight submission completes. With nothing in flight,
+ * returns the status of the last eval at once (ANE_OK if there was none).
  *   timeout_ms < 0  → wait forever
  *   timeout_ms == 0 → poll (returns ANE_OK if done, ANE_ERR_NOT_DONE otherwise)
  *   timeout_ms > 0  → wait up to timeout, returns ANE_ERR_TIMEOUT on expiry
@@ -217,17 +247,24 @@ AneStatus ane_request_wait(AneRequest* req, int32_t timeout_ms);
 /* Non-blocking completion check. */
 bool ane_request_is_done(const AneRequest* req);
 
-/* Convenience: submit + wait(-1). */
+/* Submit + wait(-1), without leaving the calling thread. */
 AneStatus ane_request_run(AneRequest* req, AneQoS qos);
 
 /* Optional completion callback fired from an internal worker thread when
  * an in-flight eval completes. Setting fn=NULL clears any prior callback.
- * Must be set before ane_request_submit; setting after submit is racy.
+ * Blocks until a callback that is already running has returned, so the old
+ * `user` may be freed as soon as this returns.
  *
- * The callback runs on a library-owned thread; do not call back into the
- * library with the same request from within the callback. */
+ * Callbacks of one request never overlap. ane_request_run fires the callback
+ * on the calling thread, ane_request_submit on a library-owned one; do not
+ * call back into the library with the same request from within it. */
 typedef void (*AneCompletionFn)(AneRequest* req, AneStatus status, void* user);
 AneStatus ane_request_set_completion(AneRequest* req, AneCompletionFn fn, void* user);
+
+/* ane_request_submit, plus a listener for this one submission. `fn` fires
+ * exactly once if this returns ANE_OK and never otherwise, after the callback
+ * installed by ane_request_set_completion (which it does not replace). */
+AneStatus ane_request_submit_notify(AneRequest* req, AneQoS qos, AneCompletionFn fn, void* user);
 
 /* Returns the most recent per-request error message (or "" if none).
  *
@@ -336,9 +373,11 @@ AneStatus ane_cache_purge_for_hash(const char* hex_hash);
  * ===================================================================== */
 
 typedef struct AneWeightEntry {
-    /* Key name inside the weights NSDictionary. Required. */
+    /* The path the MIL's BLOBFILE uses, e.g. "@model_path/weights/a.bin".
+     * Required and unique; must stay under "@model_path/". */
     const char* name;
-    /* Exactly one of (path) OR (bytes,nbytes) must be set. */
+    /* Exactly one of (path) OR (bytes,nbytes) must be set. A path is
+     * memory-mapped: do not modify the file while the open is running. */
     const char* path;
     const void* bytes;
     size_t nbytes;
@@ -459,6 +498,8 @@ int32_t ane_shared_events_num_waits(const AneSharedEvents* ev);
 /* Per-request weights override. The buffer remains caller-owned and
  * must outlive the request (or until cleared by passing NULL). */
 AneStatus ane_request_set_weights(AneRequest* req, AneBuffer* weights);
+/* Target another procedure. Each procedure has its own inputs and outputs, so
+ * changing it unbinds every buffer. ANE_ERR_INVALID_ARG if out of range. */
 AneStatus ane_request_set_procedure_index(AneRequest* req, int32_t proc_idx);
 AneStatus ane_request_set_perf_stats(AneRequest* req, AnePerfStats* ps);
 AneStatus ane_request_set_shared_events(AneRequest* req, AneSharedEvents* ev);
@@ -478,7 +519,8 @@ void* ane_buffer_iosurface_ref(const AneBuffer* buf);
 
 /* Adopt a caller-owned `IOSurfaceRef` into a fresh `AneBuffer`.
  * The buffer retains the surface; you may release your own reference
- * after this call returns OK. `nbytes` is the logical payload size. */
+ * after this call returns OK. `nbytes` is the logical payload size;
+ * ANE_ERR_INVALID_ARG if the surface is smaller than that. */
 AneStatus ane_buffer_adopt_iosurface(void* iosurface_ref, size_t nbytes, AneBuffer** out);
 
 /* =====================================================================
@@ -490,7 +532,7 @@ typedef struct AneChain AneChain;
 typedef struct AneChainStep {
     /* Request whose bindings define this stage's I/O. The request's
      * model + buffers + procedure index + signal events are used.
-     * The request must already have its inputs/outputs bound. */
+     * Every input and output of the request must already be bound. */
     AneRequest* request;
 
     /* Loopback symbol IDs wiring this stage's output to the next
@@ -766,7 +808,7 @@ AneStatus _ane_internal_fuzz_parse_one(const AneFuzzCase* fc);
 
 /* Bitmask controlling how `_ane_internal_fuzz_parse_attrs` synthesizes
  * an outer `modelAttributes` dictionary. Each ON bit either adds or
- * mutates a key to test the type-checks in `derive_specs_from_attrs`. */
+ * mutates a key to test the type-checks in `parse_schema`. */
 typedef enum {
     /* Replace `NetworkStatusList` value with a non-array. */
     ANE_FUZZ_ATTRS_NSL_NOT_ARRAY = 1U << 0U,
@@ -797,7 +839,7 @@ typedef struct AneFuzzAttrsCase {
 } AneFuzzAttrsCase;
 
 /* Synthesize a full `modelAttributes`-shaped dictionary controlled by
- * `fc` and run it through `derive_specs_from_attrs`. Returns the
+ * `fc` and run it through `parse_schema`. Returns the
  * AneStatus that the production code would have returned for this
  * input. Test-only. */
 AneStatus _ane_internal_fuzz_parse_attrs(const AneFuzzAttrsCase* fc);
@@ -826,6 +868,11 @@ AneStatus _ane_internal_fuzz_dim_as_decimal(int32_t which_dim, const char* decim
  *   0=Name, 1=Type, 2=Batches, 3=Channels, 4=Depth, 5=Height, 6=Width.
  * Tests that the `isKindOfClass:` guards correctly reject NSNull. */
 AneStatus _ane_internal_fuzz_value_is_nsnull(int32_t which_key);
+
+/* Run the canonical valid fp32 [1, 64, 1, 16] entry with these strides in
+ * place of its own (64, 64, 4096, 4096). Strides that would let rows,
+ * planes or batches overlap must be rejected. */
+AneStatus _ane_internal_fuzz_strides(int64_t row, int64_t plane, int64_t depth, int64_t batch);
 
 /* Use a `Name` with an embedded NUL byte: "valid\0continued". The
  * parser uses `strdup` after `UTF8String`, so we expect the name to

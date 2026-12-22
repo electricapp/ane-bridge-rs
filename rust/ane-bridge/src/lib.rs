@@ -60,9 +60,8 @@ use core::ffi::{CStr, c_char, c_void};
 use core::ptr;
 use std::path::Path;
 
-/// Convert a `&Path` to a `CString`, going through the OS-string bytes
-/// directly (so non-UTF-8 paths still work on Unix). On macOS this is
-/// effectively a `as_os_str().as_bytes()` round-trip.
+/// Convert a `&Path` to a `CString`. A path that is not UTF-8 is passed on
+/// as is; the C side rejects it with `InvalidArg`.
 ///
 /// # Panics
 /// Panics if the path bytes contain an interior NUL — POSIX paths
@@ -135,10 +134,10 @@ fn check(status: sys::AneStatus) -> Result<()> {
     Err(Error { status, message })
 }
 
-// Re-export FFI enums under nicer names.
-pub use sys::AneBufferAccess as BufferAccess;
+// Re-export FFI types under nicer names.
 pub use sys::AneDtype as Dtype;
 pub use sys::AneQoS as QoS;
+pub use sys::AneTensorLayout as TensorLayout;
 
 /// Trait extension giving every status/dtype/QoS enum a short string
 /// name suitable for error messages and logging.
@@ -283,6 +282,13 @@ fn tensor_spec_from_raw(p: *const sys::AneTensorSpec) -> Option<TensorSpec> {
     })
 }
 
+/// The physical layout in a `*const sys::AneTensorSpec`, or `None` if null.
+fn layout_from_raw(p: *const sys::AneTensorSpec) -> Option<TensorLayout> {
+    // SAFETY: as in `tensor_spec_from_raw`: null, or valid while the caller
+    // holds its `&Model`. The layout is copied out.
+    unsafe { p.as_ref() }.map(|spec| spec.layout)
+}
+
 impl TensorSpec {
     /// Construct a stand-alone spec. The library does not consume
     /// user-supplied specs at `Model::open` (those are derived from
@@ -357,7 +363,8 @@ pub struct OpenOptions {
 }
 
 impl OpenOptions {
-    /// Build a new options struct with the given MIL + weights paths.
+    /// Build a new options struct with the given MIL + weights paths. The files
+    /// are memory-mapped: do not modify them while [`Model::open`] is running.
     ///
     /// # Panics
     /// Panics if a path contains a NUL byte — that is always a
@@ -386,6 +393,9 @@ impl OpenOptions {
 struct ModelInner {
     /// Owning FFI handle. Released by `Drop` on the last `Arc` decrement.
     raw: *mut sys::AneModel,
+    /// For [`Model::new_instance`]: the model whose loaded program this one
+    /// shares, and which unloads it when dropped.
+    _source: Option<Model>,
 }
 
 // SAFETY:
@@ -443,6 +453,27 @@ impl core::fmt::Debug for Model {
 }
 
 impl Model {
+    /// Take ownership of the handle an `ane_model_open*` call produced.
+    fn from_open(
+        status: sys::AneStatus,
+        raw: *mut sys::AneModel,
+        source: Option<Self>,
+    ) -> Result<Self> {
+        check(status)?;
+        if raw.is_null() {
+            return Err(Error {
+                status: sys::AneStatus::Internal,
+                message: "model open returned OK but null handle".into(),
+            });
+        }
+        Ok(Self {
+            inner: Arc::new(ModelInner {
+                raw,
+                _source: source,
+            }),
+        })
+    }
+
     /// Compile and load a model.
     ///
     /// # Errors
@@ -469,16 +500,7 @@ impl Model {
         //   by inspection of `ane_bridge.m`). We treat the success
         //   case as transferring ownership of `raw` to `ModelInner`.
         let status = unsafe { sys::ane_model_open(&raw const copts, &raw mut raw) };
-        check(status)?;
-        if raw.is_null() {
-            return Err(Error {
-                status: sys::AneStatus::Internal,
-                message: "ane_model_open returned OK but null handle".into(),
-            });
-        }
-        Ok(Self {
-            inner: Arc::new(ModelInner { raw }),
-        })
+        Self::from_open(status, raw, None)
     }
 
     /// Number of declared inputs.
@@ -497,13 +519,16 @@ impl Model {
         // SAFETY: see `num_inputs`.
         unsafe { sys::ane_model_num_outputs(self.inner.raw) }
     }
-    /// Total bytes of input `idx`. 0 if `idx` is out of range.
+    /// Dense bytes of input `idx`, as [`Request::set_input_bytes`] takes them.
+    /// 0 if `idx` is out of range. A bound buffer needs
+    /// [`TensorLayout::surface_nbytes`], which adds the row padding.
     #[must_use]
     pub fn input_nbytes(&self, idx: i32) -> usize {
         // SAFETY: see `num_inputs`; the C side range-checks `idx`.
         unsafe { sys::ane_model_input_nbytes(self.inner.raw, idx) }
     }
-    /// Total bytes of output `idx`. 0 if `idx` is out of range.
+    /// Dense bytes of output `idx`, as [`Request::get_output_bytes`] returns
+    /// them. 0 if `idx` is out of range.
     #[must_use]
     pub fn output_nbytes(&self, idx: i32) -> usize {
         // SAFETY: see `num_inputs`; the C side range-checks `idx`.
@@ -543,6 +568,20 @@ impl Model {
         tensor_spec_from_raw(p)
     }
 
+    /// Physical layout of input `idx`, which a buffer passed to
+    /// [`Request::bind_input`] must follow. `None` if out of range.
+    ///
+    /// The byte-slice path ([`Request::set_input_bytes`]) handles this itself.
+    #[must_use]
+    pub fn input_layout(&self, idx: i32) -> Option<TensorLayout> {
+        self.input_layout_for_procedure(0, idx)
+    }
+    /// Physical layout of output `idx`; see [`Self::input_layout`].
+    #[must_use]
+    pub fn output_layout(&self, idx: i32) -> Option<TensorLayout> {
+        self.output_layout_for_procedure(0, idx)
+    }
+
     /// Number of declared resident state tensors (`MLState`). 0 for a
     /// stateless model. A state is a third tensor category alongside
     /// inputs and outputs; it does not count against [`Self::num_inputs`]
@@ -574,9 +613,6 @@ impl Model {
     /// Returns [`sys::AneStatus::Oom`] if allocation fails or a framework
     /// error if `ane_request_create` rejects the model.
     pub fn request(&self) -> Result<Request> {
-        let n_in = usize::try_from(self.num_inputs().max(0)).unwrap_or(0);
-        let n_out = usize::try_from(self.num_outputs().max(0)).unwrap_or(0);
-        let n_state = usize::try_from(self.num_states().max(0)).unwrap_or(0);
         let mut raw: *mut sys::AneRequest = ptr::null_mut();
         // SAFETY:
         // `inner.raw` is a valid model handle. `ane_request_create`
@@ -589,19 +625,13 @@ impl Model {
                 message: "ane_request_create returned OK but null handle".into(),
             });
         }
-        let mut bound_inputs = Vec::with_capacity(n_in);
-        bound_inputs.resize_with(n_in, || None);
-        let mut bound_outputs = Vec::with_capacity(n_out);
-        bound_outputs.resize_with(n_out, || None);
-        let mut bound_states = Vec::with_capacity(n_state);
-        bound_states.resize_with(n_state, || None);
         Ok(Request {
             raw,
-            _model: self.clone(),
+            model: self.clone(),
             callback: None,
-            bound_inputs,
-            bound_outputs,
-            bound_states,
+            bound_inputs: empty_slots(self.num_inputs()),
+            bound_outputs: empty_slots(self.num_outputs()),
+            bound_states: empty_slots(self.num_states()),
             weights_buf: None,
             perf_stats: None,
             shared_events: None,
@@ -629,7 +659,8 @@ impl Model {
         Ok(Buffer { raw })
     }
 
-    /// Allocate a buffer sized for input `idx`.
+    /// Allocate a buffer sized for input `idx`, including any row padding.
+    /// Fill it using [`Self::input_layout`].
     ///
     /// # Errors
     /// Returns [`sys::AneStatus::InvalidArg`] for an out-of-range `idx`,
@@ -648,7 +679,8 @@ impl Model {
         Ok(Buffer { raw })
     }
 
-    /// Allocate a buffer sized for output `idx`.
+    /// Allocate a buffer sized for output `idx`, including any row padding.
+    /// Read it using [`Self::output_layout`].
     ///
     /// # Errors
     /// Returns [`sys::AneStatus::InvalidArg`] for an out-of-range `idx`,
@@ -710,6 +742,32 @@ pub struct Buffer {
 // race. Callers wanting cross-thread sharing must wrap in a Mutex.
 unsafe impl Send for Buffer {}
 
+/// How [`Buffer::lock`] maps a buffer for writing.
+///
+/// There is no read-only variant: a write made under a read lock may never
+/// reach the ANE, so [`Buffer::lock_read`] hands out `&[u8]` instead.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum BufferAccess {
+    /// Write, with the current contents readable.
+    Write,
+    /// Read and write.
+    ReadWrite,
+    /// Overwrite everything. Skips the cache sync on lock, so any byte left
+    /// unwritten is undefined.
+    WriteNoSync,
+}
+
+impl BufferAccess {
+    /// The FFI spelling.
+    const fn raw(self) -> sys::AneBufferAccess {
+        match self {
+            Self::Write => sys::AneBufferAccess::Write,
+            Self::ReadWrite => sys::AneBufferAccess::ReadWrite,
+            Self::WriteNoSync => sys::AneBufferAccess::WriteNoSync,
+        }
+    }
+}
+
 impl Buffer {
     /// Allocate a fresh `IOSurface`-backed buffer of `nbytes`, independent of
     /// any open model. Same allocation as [`Model::buffer`], but usable on its
@@ -761,6 +819,27 @@ impl Buffer {
         Ok(body(&mut guard))
     }
 
+    /// Run `f` on the buffer's bytes while it is locked for reading.
+    ///
+    /// # Errors
+    /// Forwards any error from [`Self::lock_read`].
+    pub fn with_read<R, F>(&mut self, body: F) -> Result<R>
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        let guard = self.lock_read()?;
+        Ok(body(&guard))
+    }
+
+    /// Lock for reading. The guard derefs to `&[u8]` and unlocks on drop.
+    ///
+    /// # Errors
+    /// Forwards any `IOSurfaceLock` failure as
+    /// [`sys::AneStatus::Internal`].
+    pub fn lock_read(&mut self) -> Result<ReadGuard<'_>> {
+        self.lock_raw(sys::AneBufferAccess::Read).map(ReadGuard)
+    }
+
     /// Acquire an exclusive lock and return a RAII guard that derefs
     /// to a `&mut [u8]` view of the mapped `IOSurface`.
     ///
@@ -773,6 +852,12 @@ impl Buffer {
     /// Forwards any `IOSurfaceLock` failure as
     /// [`sys::AneStatus::Internal`].
     pub fn lock(&mut self, access: BufferAccess) -> Result<LockGuard<'_>> {
+        self.lock_raw(access.raw())
+    }
+
+    /// Lock with any access mode. Callers must not expose a `Read` mapping as
+    /// mutable.
+    fn lock_raw(&mut self, access: sys::AneBufferAccess) -> Result<LockGuard<'_>> {
         let mut base_ptr: *mut c_void = ptr::null_mut();
         // SAFETY:
         // `self.raw` is a non-null buffer handle owned by `self`, valid
@@ -849,6 +934,16 @@ impl core::ops::DerefMut for LockGuard<'_> {
     }
 }
 
+/// RAII guard returned by [`Buffer::lock_read`]. Derefs to `&[u8]` only.
+pub struct ReadGuard<'buf>(LockGuard<'buf>);
+
+impl core::ops::Deref for ReadGuard<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 impl Drop for LockGuard<'_> {
     fn drop(&mut self) {
         // SAFETY:
@@ -892,7 +987,7 @@ pub struct Request {
     /// Owning FFI handle.
     raw: *mut sys::AneRequest,
     /// Keep the parent model alive for at least as long as the request.
-    _model: Model,
+    model: Model,
     /// Owning box for the registered completion closure (if any). We
     /// keep a `*mut` so the address handed to C is stable across moves;
     /// freed in `Drop` or when replaced.
@@ -926,11 +1021,16 @@ pub struct Request {
 // The request is a self-contained set of bindings + a serial dispatch
 // queue on the C side. Bindings reference `AneBuffer`s (themselves
 // `Send`) and a parent `AneModel` kept alive both by the C side's own
-// refcounts and by the Rust `_model: Model` field. We deliberately do
-// NOT impl `Sync`: submit+wait must be serialized — the C atomic
-// `in_flight` only rejects concurrent submits, it does not protect a
-// concurrent wait from freeing state the worker thread still reads.
+// refcounts and by the Rust `model: Model` field. We deliberately do
+// NOT impl `Sync`: the C side rejects a concurrent submit, but bindings are
+// only safe to change by a single owner.
 unsafe impl Send for Request {}
+
+/// `count` unbound slots.
+fn empty_slots(count: i32) -> Vec<Option<Buffer>> {
+    let len = usize::try_from(count).unwrap_or(0);
+    core::iter::repeat_with(|| None).take(len).collect()
+}
 
 impl Request {
     /// Bind a buffer for input `idx`. The Request takes ownership of
@@ -1096,9 +1196,9 @@ impl Request {
     /// after the request has completed.
     ///
     /// # Errors
-    /// Returns [`sys::AneStatus::NotDone`] if called before completion,
-    /// or [`sys::AneStatus::InvalidArg`] for an out-of-range `idx` or
-    /// `out.len()` not matching the output's `nbytes`.
+    /// Returns [`sys::AneStatus::NotDone`] if no eval has finished, the eval's
+    /// own error if the last one failed, or [`sys::AneStatus::InvalidArg`] for
+    /// an out-of-range `idx` or `out.len()` not matching the output's `nbytes`.
     pub fn get_output_bytes(&mut self, idx: i32, out: &mut [u8]) -> Result<()> {
         // SAFETY:
         // - `self.raw` valid (see `bind_input`).
@@ -1122,8 +1222,8 @@ impl Request {
     /// yet drained, or the framework error from the dispatch call.
     pub fn submit(&mut self, qos: QoS) -> Result<()> {
         // SAFETY:
-        // `self.raw` is valid. The C-side atomic `in_flight` rejects
-        // concurrent submits with `Busy`. The dispatched block keeps
+        // `self.raw` is valid. The C side rejects concurrent
+        // submits with `Busy`. The dispatched block keeps
         // the request alive until its own internal flag is set, and
         // `Drop` flushes the queue before releasing.
         unsafe { check(sys::ane_request_submit(self.raw, qos)) }
@@ -1164,49 +1264,40 @@ impl Request {
     /// dropped). After `await` you can read outputs via
     /// [`Self::get_output_bytes`] or the bound buffers.
     ///
+    /// A callback installed with [`Self::on_complete`] still fires, before the
+    /// future resolves.
+    ///
     /// # Errors
-    /// Forwards any error from installing the internal callback
-    /// (`Busy` if a prior submission hasn't drained yet) or from the
-    /// underlying [`Self::submit`].
+    /// Same conditions as [`Self::submit`].
     pub fn submit_async(&mut self, qos: QoS) -> Result<EvalFuture<'_>> {
         let shared = Arc::new(EvalShared::new());
-        let shared_cb = Arc::<EvalShared>::clone(&shared);
-        self.on_complete(move |result| {
-            // Store the result first, then publish `done`. The future
-            // uses Acquire on `done` to synchronize-with this Release,
-            // so it always observes a fully-written `result`.
-            // Poison recovery: the only way these mutexes could be poisoned
-            // is if a previous holder panicked while holding the guard. The
-            // worker callback is wrapped in `catch_unwind` (see
-            // `ane_bridge_eval_trampoline`) so this is unreachable, but
-            // recovering the inner guard regardless keeps the lint clean
-            // and the runtime resilient.
-            *shared_cb
-                .result
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
-            shared_cb
-                .done
-                .store(true, core::sync::atomic::Ordering::Release);
-            // Take the waker (if any) outside the lock, then wake.
-            let waker = shared_cb
-                .waker
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            if let Some(w) = waker {
-                w.wake();
-            }
-        })?;
-        self.submit(qos)?;
+        let listener = Arc::into_raw(Arc::clone(&shared));
+        // SAFETY: `self.raw` is live. If this returns `Ok`, the C side calls
+        // `eval_trampoline` exactly once with `listener`, which takes that
+        // reference back.
+        let status = unsafe {
+            sys::ane_request_submit_notify(
+                self.raw,
+                qos,
+                Some(eval_trampoline),
+                listener.cast_mut().cast::<c_void>(),
+            )
+        };
+        if let Err(refused) = check(status) {
+            // SAFETY: the submission was refused, so nobody else will ever
+            // take back the reference made by `Arc::into_raw` above.
+            drop(unsafe { Arc::from_raw(listener) });
+            return Err(refused);
+        }
         Ok(EvalFuture {
             _request: self,
             shared,
         })
     }
 
-    /// Install a completion callback fired from the library's worker
-    /// thread when an in-flight eval completes.
+    /// Install a completion callback fired whenever an eval completes: on the
+    /// calling thread for [`Self::run`], on a worker thread otherwise. Calls
+    /// never overlap.
     ///
     /// The closure receives `Ok(())` on a successful eval or
     /// `Err(Error)` with the per-request error message captured by the
@@ -1339,6 +1430,56 @@ impl EvalShared {
             result: std::sync::Mutex::new(None),
         }
     }
+
+    /// Store the result, then wake the future. The future loads `done` with
+    /// `Acquire`, which synchronizes with the `Release` here, so once it sees
+    /// `done` it also sees the result.
+    fn complete(&self, result: Result<()>) {
+        // Nothing panics while holding these locks, so poisoning is
+        // unreachable; recovering the guard is simpler than handling it.
+        *self
+            .result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+        self.done.store(true, core::sync::atomic::Ordering::Release);
+        // Take the waker out before waking, so the lock is not held during it.
+        let waker = self
+            .waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+}
+
+/// The result of a finished eval, with the request's own error message.
+fn eval_result(req: *const sys::AneRequest, status: sys::AneStatus) -> Result<()> {
+    if matches!(status, sys::AneStatus::Ok) {
+        return Ok(());
+    }
+    // SAFETY: both trampolines pass on the request the C side gave them, which
+    // stays alive until the callback returns.
+    let message = unsafe { sys::ane_request_last_error(req) };
+    Err(Error {
+        status,
+        // SAFETY: `ane_request_last_error` returns a NUL-terminated string that
+        // is stable until the next submit on this request.
+        message: unsafe { sys_str_to_string(message) },
+    })
+}
+
+/// Listener for one [`Request::submit_async`]: completes its future.
+extern "C" fn eval_trampoline(
+    req: *mut sys::AneRequest,
+    status: sys::AneStatus,
+    user: *mut c_void,
+) {
+    // SAFETY: `user` is the reference `submit_async` handed over, and the C side
+    // calls this exactly once per accepted submission.
+    let shared = unsafe { Arc::from_raw(user.cast_const().cast::<EvalShared>()) };
+    shared.complete(eval_result(req.cast_const(), status));
 }
 
 /// Future returned by [`Request::submit_async`].
@@ -1349,7 +1490,7 @@ impl EvalShared {
 /// Dropping the future before it resolves does **not** cancel the
 /// in-flight evaluation — the ANE runs it to completion regardless.
 /// The borrowed `&mut Request` is released, but the C side's
-/// `in_flight` flag stays set until the worker finishes, so a
+/// request stays busy until the worker finishes, so a
 /// subsequent [`Request::submit`] / [`Request::submit_async`] may
 /// return [`sys::AneStatus::Busy`].
 #[must_use = "futures do nothing until awaited"]
@@ -1368,7 +1509,7 @@ impl core::future::Future for EvalFuture<'_> {
         cx: &mut core::task::Context<'_>,
     ) -> core::task::Poll<Self::Output> {
         // Fast path: the callback already ran before this poll. Poison
-        // recovery is harmless here — see `submit_async`.
+        // recovery is harmless here — see `EvalShared::complete`.
         if self.shared.done.load(core::sync::atomic::Ordering::Acquire) {
             let r = self
                 .shared
@@ -1424,37 +1565,12 @@ extern "C" fn completion_trampoline(
     //   never invokes the trampoline after a `ane_request_release`,
     //   so we cannot race with `Drop`.
     // - We borrow the closure exclusively for the duration of the
-    //   call. The C side serializes callbacks on the request's
-    //   dispatch queue, so two concurrent invocations against the
-    //   same `user` cannot occur.
+    //   call. The C side runs every eval of a request, `run` and
+    //   `submit` alike, on that request's serial queue, so two
+    //   concurrent invocations against the same `user` cannot occur.
     let cb_ref: &mut Callback = unsafe { &mut *(user.cast::<Callback>()) };
 
-    let result = if matches!(status, sys::AneStatus::Ok) {
-        Ok(())
-    } else {
-        let msg = if req.is_null() {
-            String::new()
-        } else {
-            // SAFETY:
-            // `req` is the request that the C side passed back; it is
-            // valid for the duration of this callback (the worker holds
-            // it). `ane_request_last_error` reads the per-request error
-            // string, stable until the next submit on this request.
-            let p = unsafe { sys::ane_request_last_error(req.cast_const()) };
-            if p.is_null() {
-                String::new()
-            } else {
-                // SAFETY: `p` is non-null and points to a NUL-terminated
-                // UTF-8 string owned by the request, stable for the
-                // duration of this callback.
-                unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
-            }
-        };
-        Err(Error {
-            status,
-            message: msg,
-        })
-    };
+    let result = eval_result(req.cast_const(), status);
 
     // Trap closure panics so unwinding never crosses the FFI boundary
     // into Obj-C, which would be undefined behavior.
@@ -1671,14 +1787,18 @@ pub enum WeightSource {
 /// Builder for a single named weight entry.
 #[derive(Clone, Debug)]
 pub struct WeightEntry {
-    /// Identifier matched against MIL weight references.
+    /// The path the MIL's `BLOBFILE` uses, under `@model_path/`.
     name: CString,
     /// Where the blob lives (filesystem or in-memory).
     source: WeightSource,
 }
 
 impl WeightEntry {
-    /// Build a weight entry that reads from `path`.
+    /// Build a weight entry that reads from `path`. `name` is the path the
+    /// MIL's `BLOBFILE` uses, e.g. `@model_path/weights/weight.bin`; opening
+    /// fails with `InvalidArg` if it is not under `@model_path/`.
+    ///
+    /// The file is memory-mapped: do not modify it while the open is running.
     ///
     /// # Panics
     /// Panics if `name` or `path` contain a NUL byte.
@@ -1693,7 +1813,8 @@ impl WeightEntry {
         }
     }
 
-    /// Build a weight entry from an in-memory blob.
+    /// Build a weight entry from an in-memory blob. `name` is as in
+    /// [`Self::from_path`].
     ///
     /// # Panics
     /// Panics if `name` contains a NUL byte.
@@ -1915,16 +2036,7 @@ impl Model {
         // stack frame and live across the call. `ane_model_open_ex`
         // copies what it needs and writes a non-null handle on success.
         let status = unsafe { sys::ane_model_open_ex(&raw const copts, &raw mut raw) };
-        check(status)?;
-        if raw.is_null() {
-            return Err(Error {
-                status: sys::AneStatus::Internal,
-                message: "ane_model_open_ex returned OK but null handle".into(),
-            });
-        }
-        Ok(Self {
-            inner: Arc::new(ModelInner { raw }),
-        })
+        Self::from_open(status, raw, None)
     }
 
     /// Open via the file-based path (`_ANEModel modelAtURL:key:`).
@@ -1949,16 +2061,7 @@ impl Model {
         let mut raw: *mut sys::AneModel = core::ptr::null_mut();
         // SAFETY: see `open_ex`.
         let status = unsafe { sys::ane_model_open_file(&raw const copts, &raw mut raw) };
-        check(status)?;
-        if raw.is_null() {
-            return Err(Error {
-                status: sys::AneStatus::Internal,
-                message: "ane_model_open_file returned OK but null handle".into(),
-            });
-        }
-        Ok(Self {
-            inner: Arc::new(ModelInner { raw }),
-        })
+        Self::from_open(status, raw, None)
     }
 
     /// Open with the real-time priority class.
@@ -1975,16 +2078,7 @@ impl Model {
         let mut raw: *mut sys::AneModel = core::ptr::null_mut();
         // SAFETY: see `Model::open`.
         let status = unsafe { sys::ane_model_open_realtime(&raw const copts, &raw mut raw) };
-        check(status)?;
-        if raw.is_null() {
-            return Err(Error {
-                status: sys::AneStatus::Internal,
-                message: "ane_model_open_realtime returned OK but null handle".into(),
-            });
-        }
-        Ok(Self {
-            inner: Arc::new(ModelInner { raw }),
-        })
+        Self::from_open(status, raw, None)
     }
 
     /// Real-time variant of [`Model::open_ex`].
@@ -1997,16 +2091,7 @@ impl Model {
         let mut raw: *mut sys::AneModel = core::ptr::null_mut();
         // SAFETY: see `open_ex`.
         let status = unsafe { sys::ane_model_open_realtime_ex(&raw const copts, &raw mut raw) };
-        check(status)?;
-        if raw.is_null() {
-            return Err(Error {
-                status: sys::AneStatus::Internal,
-                message: "ane_model_open_realtime_ex returned OK but null handle".into(),
-            });
-        }
-        Ok(Self {
-            inner: Arc::new(ModelInner { raw }),
-        })
+        Self::from_open(status, raw, None)
     }
 
     /// Number of procedures (entry points) declared by the loaded model. Always >= 1.
@@ -2044,6 +2129,22 @@ impl Model {
         // SAFETY: see `output`.
         let p = unsafe { sys::ane_model_output_spec_for_procedure(self.inner.raw, proc_idx, idx) };
         tensor_spec_from_raw(p)
+    }
+
+    /// Physical layout of input `idx` of procedure `proc_idx`.
+    #[must_use]
+    pub fn input_layout_for_procedure(&self, proc_idx: i32, idx: i32) -> Option<TensorLayout> {
+        // SAFETY: see `input`.
+        let p = unsafe { sys::ane_model_input_spec_for_procedure(self.inner.raw, proc_idx, idx) };
+        layout_from_raw(p)
+    }
+
+    /// Physical layout of output `idx` of procedure `proc_idx`.
+    #[must_use]
+    pub fn output_layout_for_procedure(&self, proc_idx: i32, idx: i32) -> Option<TensorLayout> {
+        // SAFETY: see `output`.
+        let p = unsafe { sys::ane_model_output_spec_for_procedure(self.inner.raw, proc_idx, idx) };
+        layout_from_raw(p)
     }
 
     /// Byte size of input `idx` of procedure `proc_idx`.
@@ -2179,13 +2280,11 @@ impl Buffer {
     /// reference after this call returns `Ok`.
     ///
     /// # Safety
-    /// `surface` must be a live `IOSurfaceRef`. `nbytes` should be the
-    /// logical payload size; the framework validates it against the
-    /// surface metadata.
+    /// `surface` must be a live `IOSurfaceRef`.
     ///
     /// # Errors
-    /// Returns [`sys::AneStatus::InvalidArg`] if `surface` is null or
-    /// `nbytes` exceeds the surface payload, or the framework error.
+    /// Returns [`sys::AneStatus::InvalidArg`] if `surface` is null or smaller
+    /// than `nbytes`, or the framework error.
     pub unsafe fn adopt_iosurface(surface: *mut c_void, nbytes: usize) -> Result<Self> {
         let mut raw: *mut sys::AneBuffer = core::ptr::null_mut();
         // SAFETY: see method docs.
@@ -2434,14 +2533,22 @@ impl Request {
         Ok(())
     }
 
-    /// Select which procedure (entry point) this request targets.
+    /// Select which procedure (entry point) this request targets. Each has its
+    /// own inputs and outputs, so changing it drops every bound buffer.
     ///
     /// # Errors
     /// Returns [`sys::AneStatus::InvalidArg`] if `proc_idx` is outside
     /// `[0, num_procedures)`.
     pub fn set_procedure_index(&mut self, proc_idx: i32) -> Result<()> {
+        if proc_idx == self.procedure_index() {
+            return Ok(());
+        }
         // SAFETY: integer setter on a live request.
-        check(unsafe { sys::ane_request_set_procedure_index(self.raw, proc_idx) })
+        check(unsafe { sys::ane_request_set_procedure_index(self.raw, proc_idx) })?;
+        // The C side has forgotten the old bindings, so their buffers can go.
+        self.bound_inputs = empty_slots(self.model.num_inputs_for_procedure(proc_idx));
+        self.bound_outputs = empty_slots(self.model.num_outputs_for_procedure(proc_idx));
+        Ok(())
     }
 
     /// Currently-set procedure index. Defaults to 0.
@@ -2829,16 +2936,7 @@ impl Model {
         let status = unsafe {
             sys::ane_model_new_instance(self.inner.raw, &raw const params, qos, &raw mut raw)
         };
-        check(status)?;
-        if raw.is_null() {
-            return Err(Error {
-                status: sys::AneStatus::Internal,
-                message: "ane_model_new_instance returned OK but null handle".into(),
-            });
-        }
-        Ok(Self {
-            inner: Arc::new(ModelInner { raw }),
-        })
+        Self::from_open(status, raw, Some(self.clone()))
     }
 
     /// Apply a session hint to this model. Returns the framework's
@@ -2900,16 +2998,7 @@ impl Model {
         let mut raw: *mut sys::AneModel = core::ptr::null_mut();
         // SAFETY: `copts` lives across the call; the C side reads it once.
         let status = unsafe { sys::ane_model_open_file_ex(&raw const copts, &raw mut raw) };
-        check(status)?;
-        if raw.is_null() {
-            return Err(Error {
-                status: sys::AneStatus::Internal,
-                message: "ane_model_open_file_ex returned OK but null handle".into(),
-            });
-        }
-        Ok(Self {
-            inner: Arc::new(ModelInner { raw }),
-        })
+        Self::from_open(status, raw, None)
     }
 }
 
@@ -3507,20 +3596,14 @@ impl StateModel {
                 message: "E5RT stream not available: call predict() at least once first".into(),
             });
         }
-        // SAFETY: `self.raw` is a live model handle; returns a borrowed,
-        // engine-owned operation handle or null.
-        let op = unsafe { sys::ane_state_e5rt_operation_at(self.raw, 0) };
-        if op.is_null() {
-            return Err(Error {
-                status: sys::AneStatus::Unsupported,
-                message: "no E5RT operation available: call predict() at least once first".into(),
-            });
-        }
-        Ok(E5rtRunner {
+        let mut runner = E5rtRunner {
             model: self,
-            op,
-            ports: Vec::new(),
-        })
+            op: ptr::null_mut(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+        };
+        runner.refresh_ports()?;
+        Ok(runner)
     }
 }
 
@@ -4214,63 +4297,154 @@ impl E5rtOperation<'_> {
 /// ports are left bound to the engine's resident buffers, so state persists and
 /// is shared with ordinary `predict` calls.
 ///
-/// Ports are retained from the engine once per name and reused (a small,
+/// Ports are retained from the engine once per operation and reused (a small,
 /// bounded borrow — the engine co-owns them, and releasing an io port aborts,
 /// so they are never released).
 pub struct E5rtRunner<'model> {
     /// The model whose borrowed stream + operation this drives.
     model: &'model StateModel,
-    /// Borrowed, engine-owned operation handle.
+    /// Borrowed, engine-owned operation handle that the ports belong to.
     op: sys::espresso::Operation,
-    /// Cached retained ports: `(name, is_input, port)`.
-    ports: Vec<(String, bool, sys::espresso::IoPort)>,
+    /// Every input port of `op`.
+    inputs: Vec<E5rtPort>,
+    /// Every output port of `op`.
+    outputs: Vec<E5rtPort>,
+}
+
+/// One input or output port of an operation.
+struct E5rtPort {
+    /// Name to bind it by.
+    name: String,
+    /// Handle retained from the engine.
+    raw: sys::espresso::IoPort,
+}
+
+/// An E5RT port getter: `(operation, name, *mut port) -> error_code`.
+type E5rtRetainPortFn = unsafe extern "C" fn(
+    sys::espresso::Operation,
+    *const c_char,
+    *mut sys::espresso::IoPort,
+) -> sys::espresso::E5rtErrorCode;
+
+/// Retain the named ports of `op`.
+///
+/// # Safety
+/// `op` must be live, and `retain` must be one of the
+/// `e5rt_execution_stream_operation_retain_*_port` functions.
+unsafe fn retain_ports(
+    op: sys::espresso::Operation,
+    names: Vec<String>,
+    retain: E5rtRetainPortFn,
+) -> Result<Vec<E5rtPort>> {
+    names
+        .into_iter()
+        .map(|name| {
+            let c = CString::new(name.as_str()).map_err(|_nul| Error {
+                status: sys::AneStatus::Internal,
+                message: "port name contains a NUL byte".into(),
+            })?;
+            let mut raw: sys::espresso::IoPort = ptr::null_mut();
+            // SAFETY: `op` is live per the contract; `c` lives for the call;
+            // `raw` is written on success.
+            let rc = unsafe { retain(op, c.as_ptr(), &raw mut raw) };
+            e5rt_check(rc, "e5rt_execution_stream_operation_retain_port")?;
+            if raw.is_null() {
+                return Err(Error {
+                    status: sys::AneStatus::Internal,
+                    message: format!("retain port '{name}' returned OK but null handle"),
+                });
+            }
+            Ok(E5rtPort { name, raw })
+        })
+        .collect()
+}
+
+/// Bind one buffer to every port.
+///
+/// All of them, every time: a port keeps its last buffer without retaining it,
+/// so a port left out would have the ANE use memory that may be freed by now.
+fn bind_ports(ports: &[E5rtPort], buffers: &[(&str, &E5rtBuffer<'_>)]) -> Result<()> {
+    if buffers.len() != ports.len() {
+        return Err(Error {
+            status: sys::AneStatus::InvalidArg,
+            message: format!("{} buffers given for {} ports", buffers.len(), ports.len()),
+        });
+    }
+    for port in ports {
+        // Field access rather than a tuple pattern keeps the
+        // `pattern_type_mismatch` restriction lint happy.
+        let Some(pair) = buffers.iter().find(|pair| pair.0 == port.name) else {
+            return Err(Error {
+                status: sys::AneStatus::InvalidArg,
+                message: format!("no buffer given for port '{}'", port.name),
+            });
+        };
+        // SAFETY: `port.raw` is a live io port and `pair.1` a live buffer
+        // object. The framework checks that the buffer fits the port.
+        let rc =
+            unsafe { sys::espresso::e5rt_io_port_bind_buffer_object(port.raw, pair.1.as_raw()) };
+        e5rt_check(rc, "e5rt_io_port_bind_buffer_object")?;
+    }
+    Ok(())
 }
 
 impl core::fmt::Debug for E5rtRunner<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("E5rtRunner")
-            .field("ports", &self.ports.len())
+            .field("inputs", &self.inputs.len())
+            .field("outputs", &self.outputs.len())
             .finish_non_exhaustive()
     }
 }
 
 impl E5rtRunner<'_> {
-    /// Retain (once) and cache the named input/output port.
-    fn cached_port(&mut self, name: &str, is_input: bool) -> Result<sys::espresso::IoPort> {
-        // Field access (`.0`/`.1`/`.2`) rather than a tuple pattern keeps the
-        // `pattern_type_mismatch` restriction lint happy on the borrowed entry.
-        if let Some(entry) = self
-            .ports
-            .iter()
-            .find(|entry| entry.0 == name && entry.1 == is_input)
-        {
-            return Ok(entry.2);
-        }
-        let c = CString::new(name).map_err(|_nul| Error {
-            status: sys::AneStatus::InvalidArg,
-            message: "port name contains a NUL byte".into(),
-        })?;
-        let mut port: sys::espresso::IoPort = ptr::null_mut();
-        // Pick the entry point first (safe), so the `unsafe` block holds exactly
-        // one operation (the call).
-        let retain = if is_input {
-            sys::espresso::e5rt_execution_stream_operation_retain_input_port
-        } else {
-            sys::espresso::e5rt_execution_stream_operation_retain_output_port
-        };
-        // SAFETY: `self.op` is a live engine-owned operation; `c` lives for the
-        // call; `port` is written on success. The port is engine-co-owned and
-        // never released (cached and reused).
-        let rc = unsafe { retain(self.op, c.as_ptr(), &raw mut port) };
-        e5rt_check(rc, "e5rt_execution_stream_operation_retain_port")?;
-        if port.is_null() {
+    /// Point the runner at the engine's current operation. The engine can
+    /// rebuild its operation (e.g. on a reshape), and the ports of the old one
+    /// go with it.
+    fn refresh_ports(&mut self) -> Result<()> {
+        // SAFETY: `self.model.raw` is a live model handle; returns a borrowed,
+        // engine-owned operation handle or null.
+        let op = unsafe { sys::ane_state_e5rt_operation_at(self.model.raw, 0) };
+        if op.is_null() {
             return Err(Error {
-                status: sys::AneStatus::Internal,
-                message: format!("retain port '{name}' returned OK but null handle"),
+                status: sys::AneStatus::Unsupported,
+                message: "no E5RT operation available: call predict() at least once first".into(),
             });
         }
-        self.ports.push((name.to_owned(), is_input, port));
-        Ok(port)
+        if op == self.op {
+            return Ok(());
+        }
+        let view = E5rtOperation {
+            raw: op,
+            _src: core::marker::PhantomData,
+        };
+        // SAFETY: `op` is live, and this is an input-port getter.
+        let inputs = unsafe {
+            retain_ports(
+                op,
+                view.input_names(),
+                sys::espresso::e5rt_execution_stream_operation_retain_input_port,
+            )
+        }?;
+        // SAFETY: `op` is live, and this is an output-port getter.
+        let outputs = unsafe {
+            retain_ports(
+                op,
+                view.output_names(),
+                sys::espresso::e5rt_execution_stream_operation_retain_output_port,
+            )
+        }?;
+        if outputs.is_empty() {
+            // The name query failed: running would leave ports unbound.
+            return Err(Error {
+                status: sys::AneStatus::Internal,
+                message: "the E5RT operation reports no outputs".into(),
+            });
+        }
+        self.op = op;
+        self.inputs = inputs;
+        self.outputs = outputs;
+        Ok(())
     }
 
     /// Run one inference step: bind `inputs` / `outputs` (by port name) to the
@@ -4279,11 +4453,13 @@ impl E5rtRunner<'_> {
     /// the host boundary.
     ///
     /// Write inputs into their [`E5rtBuffer`]s before calling, and read outputs
-    /// after; the buffers must be sized for the operation's tensors.
+    /// after. Every input and output of the operation needs a buffer, sized for
+    /// its tensor, on every call.
     ///
     /// # Errors
     /// [`sys::AneStatus::Unsupported`] if the stream is gone (predict first);
-    /// [`sys::AneStatus::InvalidArg`] for a NUL in a name;
+    /// [`sys::AneStatus::InvalidArg`] if a port has no buffer or a name matches
+    /// no port;
     /// [`sys::AneStatus::Internal`] (with the framework message) if any e5rt
     /// step fails (e.g. a buffer that does not fit its port).
     pub fn execute(
@@ -4354,7 +4530,7 @@ impl E5rtRunner<'_> {
         }
         Ok(E5rtInflight {
             rx,
-            done: false,
+            outcome: None,
             _io: core::marker::PhantomData,
         })
     }
@@ -4373,28 +4549,7 @@ impl E5rtRunner<'_> {
                 message: "E5RT stream not available: call predict() at least once first".into(),
             });
         }
-        // Re-resolve the live operation every call rather than trusting the
-        // pointer cached at runner-build time. The engine can rebuild its
-        // stream/operation (e.g. on a reshape or stream-pool churn), which would
-        // leave `self.op` — and the ports retained from it — dangling. This is
-        // ~3 extra ivar reads on a walk we already do for the stream above, so
-        // it is cheap; if the op did change, the cached ports belonged to the
-        // old operation, so drop them and let `cached_port` re-retain from the
-        // new one (io ports are engine-co-owned and never released, so dropping
-        // the cache entries simply forgets them — consistent with `cached_port`).
-        // SAFETY: `self.model.raw` is a live model handle; returns a borrowed,
-        // engine-owned operation handle or null.
-        let op = unsafe { sys::ane_state_e5rt_operation_at(self.model.raw, 0) };
-        if op.is_null() {
-            return Err(Error {
-                status: sys::AneStatus::Unsupported,
-                message: "E5RT operation no longer available (engine torn down?)".into(),
-            });
-        }
-        if op != self.op {
-            self.ports.clear();
-            self.op = op;
-        }
+        self.refresh_ports()?;
         // SAFETY: `stream` is a live engine-owned execution stream. Reset then
         // prepare must precede binding/encoding (verified ordering).
         let reset_rc = unsafe { sys::espresso::e5rt_execution_stream_reset(stream) };
@@ -4407,23 +4562,8 @@ impl E5rtRunner<'_> {
             prep_rc,
             "e5rt_execution_stream_operation_prepare_op_for_encode",
         )?;
-        // Field access (`.0`/`.1`) avoids the `pattern_type_mismatch` lint on
-        // the borrowed `(name, buffer)` pairs.
-        for pair in inputs {
-            let port = self.cached_port(pair.0, true)?;
-            // SAFETY: `port` is a live io port; `pair.1` is a live buffer object.
-            // Binding after reset is the verified order.
-            let bind_rc =
-                unsafe { sys::espresso::e5rt_io_port_bind_buffer_object(port, pair.1.as_raw()) };
-            e5rt_check(bind_rc, "e5rt_io_port_bind_buffer_object (input)")?;
-        }
-        for pair in outputs {
-            let port = self.cached_port(pair.0, false)?;
-            // SAFETY: `port` is a live io port; `pair.1` is a live buffer object.
-            let bind_rc =
-                unsafe { sys::espresso::e5rt_io_port_bind_buffer_object(port, pair.1.as_raw()) };
-            e5rt_check(bind_rc, "e5rt_io_port_bind_buffer_object (output)")?;
-        }
+        bind_ports(&self.inputs, inputs)?;
+        bind_ports(&self.outputs, outputs)?;
         // SAFETY: `stream` and `self.op` are live; the ports are bound.
         let encode_rc =
             unsafe { sys::espresso::e5rt_execution_stream_encode_operation(stream, self.op) };
@@ -4461,8 +4601,8 @@ unsafe extern "C" fn e5rt_async_trampoline(
 pub struct E5rtInflight<'io> {
     /// Receives `true` on success (`err` null) when the completion fires.
     rx: std::sync::mpsc::Receiver<bool>,
-    /// Whether the completion has already been consumed.
-    done: bool,
+    /// The result, once the completion has been received.
+    outcome: Option<Result<()>>,
     /// Borrows the runner + bound buffers for `'io`.
     _io: core::marker::PhantomData<&'io ()>,
 }
@@ -4491,37 +4631,33 @@ impl E5rtInflight<'_> {
     /// [`sys::AneStatus::Internal`] if the completion reported an error or the
     /// channel closed before firing.
     pub fn wait_timeout(&mut self, timeout: core::time::Duration) -> Option<Result<()>> {
-        if self.done {
-            return Some(Ok(()));
+        if self.outcome.is_none() {
+            self.outcome = match self.rx.recv_timeout(timeout) {
+                Ok(ok) => Some(Self::interpret(ok)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Some(Err(Self::closed())),
+            };
         }
-        match self.rx.recv_timeout(timeout) {
-            Ok(ok) => {
-                self.done = true;
-                Some(Self::interpret(ok))
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                self.done = true;
-                Some(Err(Error {
-                    status: sys::AneStatus::Internal,
-                    message: "e5rt async completion channel closed before firing".into(),
-                }))
-            }
-        }
+        self.outcome.clone()
     }
 
-    /// Block once for the completion; idempotent (so `Drop` can also wait).
+    /// Block for the completion. Later calls, from `Drop` or the user, repeat
+    /// the first result.
     fn wait_inner(&mut self) -> Result<()> {
-        if self.done {
-            return Ok(());
-        }
-        self.done = true;
-        match self.rx.recv() {
-            Ok(ok) => Self::interpret(ok),
-            Err(_recv) => Err(Error {
-                status: sys::AneStatus::Internal,
-                message: "e5rt async completion channel closed before firing".into(),
-            }),
+        self.outcome
+            .get_or_insert_with(|| {
+                self.rx
+                    .recv()
+                    .map_or_else(|_closed| Err(Self::closed()), Self::interpret)
+            })
+            .clone()
+    }
+
+    /// The error for a completion that was dropped without firing.
+    fn closed() -> Error {
+        Error {
+            status: sys::AneStatus::Internal,
+            message: "e5rt async completion channel closed before firing".into(),
         }
     }
 
@@ -4543,5 +4679,39 @@ impl Drop for E5rtInflight<'_> {
         // Block until completion so the ANE is not still writing into the
         // about-to-be-freed borrowed buffers.
         drop(self.wait_inner());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A handle whose submission completed with `ok`.
+    fn completed(ok: bool) -> E5rtInflight<'static> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        tx.send(ok).unwrap_or(());
+        E5rtInflight {
+            rx,
+            outcome: None,
+            _io: core::marker::PhantomData,
+        }
+    }
+
+    /// Asking twice used to turn a failure into a success.
+    #[test]
+    fn inflight_repeats_its_result() {
+        let zero = core::time::Duration::ZERO;
+        let mut failed = completed(false);
+        for _attempt in 0..2 {
+            let result = failed.wait_timeout(zero);
+            assert!(matches!(result, Some(Err(_))), "got {result:?}");
+        }
+        assert!(failed.wait().is_err(), "wait agrees with wait_timeout");
+
+        let mut fine = completed(true);
+        for _attempt in 0..2 {
+            let result = fine.wait_timeout(zero);
+            assert!(matches!(result, Some(Ok(()))), "got {result:?}");
+        }
     }
 }

@@ -7,6 +7,7 @@
 #![allow(unreachable_pub)]
 #![allow(
     clippy::allow_attributes,
+    clippy::definition_in_module_root,
     clippy::allow_attributes_without_reason,
     clippy::unwrap_used,
     clippy::expect_used,
@@ -85,7 +86,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tempfile::TempDir;
 
-fn unique_token() -> String {
+pub fn unique_token() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
@@ -143,7 +144,7 @@ pub struct Fixture {
 }
 
 impl Fixture {
-    fn from(mil: &str) -> Self {
+    pub fn from(mil: &str) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let mil_path = dir.path().join("model.mil");
         let wts_path = dir.path().join("weights.bin");
@@ -153,6 +154,17 @@ impl Fixture {
             _dir: dir,
             mil: mil_path,
             weights: wts_path,
+        }
+    }
+    /// A program written with `ane-bridge-mil`.
+    #[allow(dead_code)] // used only by tests/layout.rs and tests/integration.rs
+    pub fn from_graph(graph: &ane_bridge_mil::Graph, outputs: &[&ane_bridge_mil::Val]) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mil, weights) = graph.save(dir.path(), outputs).expect("write program");
+        Self {
+            _dir: dir,
+            mil,
+            weights,
         }
     }
     #[allow(dead_code)] // corpus.rs builds its own fixtures inline

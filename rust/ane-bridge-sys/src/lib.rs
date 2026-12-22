@@ -126,8 +126,33 @@ pub enum AneBufferAccess {
     WriteNoSync = 4,
 }
 
-/// One row of the tensor schema. The pointed-to buffers do not need to
-/// outlive the `ane_model_open` call — the library copies them out.
+/// How a tensor is laid out inside its `IOSurface`, as the ANE compiler
+/// reports it.
+///
+/// Element `(n, d, c, h, w)` starts at byte `n * batch_stride +
+/// d * depth_stride + (c / interleave) * plane_stride + h * row_stride +
+/// (w * interleave + c % interleave) * element_size`.
+/// Rows are padded to 64 bytes, so the surface is larger than the dense tensor
+/// unless a row already is a multiple of 64 bytes.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AneTensorLayout {
+    /// Bytes from one row to the next.
+    pub row_stride: usize,
+    /// Bytes from one channel to the next.
+    pub plane_stride: usize,
+    /// Bytes from one depth slice to the next.
+    pub depth_stride: usize,
+    /// Bytes from one batch to the next.
+    pub batch_stride: usize,
+    /// Channels stored side by side in each row: 1 for a tensor, 4 for a BGRA
+    /// `pixel_buffer`, whose dense bytes are its pixels in order.
+    pub interleave: usize,
+    /// The size a bound buffer must have.
+    pub surface_nbytes: usize,
+}
+
+/// Schema of one tensor, derived from the loaded model and owned by it.
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct AneTensorSpec {
@@ -139,6 +164,8 @@ pub struct AneTensorSpec {
     pub rank: i32,
     /// Pointer to `rank` `i64` elements giving the extent of each axis.
     pub shape: *const i64,
+    /// Physical layout of the tensor's surface.
+    pub layout: AneTensorLayout,
 }
 
 /// Arguments to `ane_model_open`. Input/output specs are derived from
@@ -155,26 +182,34 @@ pub struct AneModelOpenOptions {
 }
 
 /// Opaque model handle. Use `*mut AneModel` / `*const AneModel`.
-pub enum AneModel {}
+#[repr(C)]
+pub struct AneModel([u8; 0]);
 /// Opaque IOSurface-backed buffer.
-pub enum AneBuffer {}
+#[repr(C)]
+pub struct AneBuffer([u8; 0]);
 /// Opaque request (one set of bindings + worker queue).
-pub enum AneRequest {}
+#[repr(C)]
+pub struct AneRequest([u8; 0]);
 /// Opaque hardware-counters object populated by `_ANEPerformanceStats`.
 /// Pass to a [`AneRequest`] before submit; read counters back after wait.
-pub enum AnePerfStats {}
+#[repr(C)]
+pub struct AnePerfStats([u8; 0]);
 /// Opaque container of signal + wait events for GPU↔ANE synchronization.
 /// Wraps `_ANESharedEvents`.
-pub enum AneSharedEvents {}
+#[repr(C)]
+pub struct AneSharedEvents([u8; 0]);
 /// Opaque pipeline that submits multiple linked models as one ANE dispatch.
 /// Wraps an `NSArray<_ANEChainingRequest*>`.
-pub enum AneChain {}
+#[repr(C)]
+pub struct AneChain([u8; 0]);
 
 /// Opaque CoreML-backed stateful model handle (wraps `MLModel`). Distinct
 /// backend from [`AneModel`]; see the `ane_state_*` functions.
-pub enum AneStateModel {}
+#[repr(C)]
+pub struct AneStateModel([u8; 0]);
 /// Opaque ANE-resident state buffer (wraps `MLState` — e.g. a KV cache).
-pub enum AneState {}
+#[repr(C)]
+pub struct AneState([u8; 0]);
 
 /// Device-level facts about the ANE on this machine, returned by
 /// [`ane_device_info`]. Backed by `_ANEVirtualClient`.
@@ -198,7 +233,7 @@ pub struct AneDeviceInfo {
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct AneWeightEntry {
-    /// Dictionary key the MIL references this blob by. Required.
+    /// The path the MIL's `BLOBFILE` uses, under `@model_path/`. Required.
     pub name: *const c_char,
     /// File path to read the blob from, or null if `bytes` is set.
     pub path: *const c_char,
@@ -274,7 +309,8 @@ pub enum AneEventType {
 }
 
 /// Opaque per-process session hint handed to `_ANEVirtualClient`.
-pub enum AneSessionHint {}
+#[repr(C)]
+pub struct AneSessionHint([u8; 0]);
 
 /// Tag selecting which load-tuning hint to apply.
 #[repr(C)]
@@ -328,9 +364,9 @@ pub struct AneChainStep {
     pub memory_pool_id: u64,
 }
 
-/// Completion callback signature: `(request, status, user_ptr)`. Invoked
-/// from a library-owned worker thread; do not re-enter the library with
-/// the same request from within the callback.
+/// Completion callback signature: `(request, status, user_ptr)`. Callbacks of
+/// one request never overlap; do not re-enter the library with the same
+/// request from within one.
 pub type AneCompletionFn =
     unsafe extern "C" fn(req: *mut AneRequest, status: AneStatus, user: *mut c_void);
 
@@ -549,7 +585,8 @@ unsafe extern "C" {
         nbytes: usize,
     ) -> AneStatus;
 
-    /// Fast-path: memcpy `nbytes` of the completed output `idx` into `data`.
+    /// Fast-path: copy the dense bytes of output `idx` into `data`. Fails if
+    /// the last eval did, or if none has finished.
     ///
     /// # Safety
     /// `req` must be live, with the most recent submission complete.
@@ -569,6 +606,19 @@ unsafe extern "C" {
     /// filled. Submission borrows the bound buffers until completion —
     /// the caller must not release them concurrently.
     pub fn ane_request_submit(req: *mut AneRequest, qos: AneQoS) -> AneStatus;
+
+    /// [`ane_request_submit`], plus a listener for this one submission: `fn_`
+    /// fires exactly once if this returns `Ok`, and never otherwise.
+    ///
+    /// # Safety
+    /// As [`ane_request_submit`]. `fn_` must be safe to call from any thread,
+    /// and `user` must stay valid until it fires.
+    pub fn ane_request_submit_notify(
+        req: *mut AneRequest,
+        qos: AneQoS,
+        fn_: Option<AneCompletionFn>,
+        user: *mut c_void,
+    ) -> AneStatus;
 
     /// Wait up to `timeout_ms` for the in-flight submission to complete.
     /// `< 0` = forever, `0` = poll.
@@ -968,6 +1018,7 @@ unsafe extern "C" {
     pub fn ane_request_set_weights(req: *mut AneRequest, weights: *mut AneBuffer) -> AneStatus;
 
     /// Select which procedure (entry point) this request targets. Default 0.
+    /// Changing it unbinds every buffer.
     ///
     /// # Safety
     /// `req` must be live. `proc_idx` is bounds-checked against
@@ -1017,6 +1068,7 @@ unsafe extern "C" {
     pub fn ane_buffer_iosurface_ref(buf: *const AneBuffer) -> *mut c_void;
 
     /// Wrap a caller-supplied `IOSurfaceRef` in a fresh `AneBuffer` (`CFRetain`s the surface).
+    /// `InvalidArg` if the surface holds fewer than `nbytes` bytes.
     ///
     /// # Safety
     /// `surface` must point to a live `IOSurfaceRef`. The bridge
@@ -1415,6 +1467,8 @@ unsafe extern "C" {
     /// Internal: replace one dict value with `NSNull`. `which_key`:
     /// 0=Name, 1=Type, 2..=6=dims in Batches/Channels/Depth/Height/Width order.
     pub fn _ane_internal_fuzz_value_is_nsnull(which_key: i32) -> AneStatus;
+    /// Internal: the canonical `[1, 64, 1, 16]` fp32 entry with these strides.
+    pub fn _ane_internal_fuzz_strides(row: i64, plane: i64, depth: i64, batch: i64) -> AneStatus;
     /// Internal: name has an embedded NUL byte.
     pub fn _ane_internal_fuzz_name_with_embedded_nul() -> AneStatus;
     /// Internal: name of length `length` (capped internally).

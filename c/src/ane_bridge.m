@@ -5,10 +5,16 @@
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <objc/message.h>
+#import <assert.h>
+#import <errno.h>
+#import <fcntl.h>
 #import <pthread.h>
 #import <stdatomic.h>
-#import <string.h>
 #import <stdlib.h>
+#import <string.h>
+#import <sys/file.h>
+#import <time.h>
+#import <unistd.h>
 
 #define ANE_BRIDGE_VERSION "0.1.0"
 
@@ -220,33 +226,6 @@ AneStatus ane_buffer_create(size_t nbytes, AneBuffer** out) {
     return ANE_OK;
 }
 
-AneStatus ane_buffer_create_for_input(const AneModel* m, int32_t idx, AneBuffer** out) {
-    clear_last_error();
-    size_t n = ane_model_input_nbytes(m, idx);
-    if (n == 0) {
-        return ANE_ERR_INVALID_ARG;
-    }
-    return ane_buffer_create(n, out);
-}
-
-AneStatus ane_buffer_create_for_output(const AneModel* m, int32_t idx, AneBuffer** out) {
-    clear_last_error();
-    size_t n = ane_model_output_nbytes(m, idx);
-    if (n == 0) {
-        return ANE_ERR_INVALID_ARG;
-    }
-    return ane_buffer_create(n, out);
-}
-
-AneStatus ane_buffer_create_for_state(const AneModel* m, int32_t idx, AneBuffer** out) {
-    clear_last_error();
-    size_t n = ane_model_state_nbytes(m, idx);
-    if (n == 0) {
-        return ANE_ERR_INVALID_ARG;
-    }
-    return ane_buffer_create(n, out);
-}
-
 void ane_buffer_release(AneBuffer* b) {
     if (!b) {
         return;
@@ -309,596 +288,792 @@ uint32_t ane_buffer_iosurface_id(const AneBuffer* b) {
 }
 
 /* ============================================================
- * Model
+ * Model schema
  * ============================================================ */
 
+/* One input or output of a procedure. */
 typedef struct {
-    char* name;
-    AneDtype dtype;
-    int32_t rank;
-    int64_t* shape;
-    size_t nbytes;
-} OwnedSpec;
+    AneTensorSpec spec; /* the public view; `spec.shape` points at `shape` below */
+    int64_t shape[5];
+    size_t batches;
+    size_t depth;
+    size_t planes; /* channels / interleave */
+    size_t height;
+    size_t row_nbytes; /* one row, without its padding */
+    size_t nbytes;     /* the dense tensor: every row, without padding */
+} Port;
 
-typedef struct ProcSpecs {
-    int32_t num_inputs;
-    int32_t num_outputs;
-    int32_t num_states;
-    OwnedSpec* input_specs;
-    OwnedSpec* output_specs;
-    OwnedSpec* state_specs;
-    AneTensorSpec* input_view;
-    AneTensorSpec* output_view;
-    AneTensorSpec* state_view;
-} ProcSpecs;
+typedef struct {
+    Port* ports;
+    int32_t count;
+    /* The number `_ANERequest` knows each port by. Ports are numbered across the
+     * whole model, so these start at 0 only in the first procedure. */
+    NSArray* symbols;
+} PortList;
+
+typedef struct {
+    PortList inputs;
+    PortList outputs;
+    /* Always empty: the _ANE compile path rejects state ops. See ane_state.m. */
+    PortList states;
+} Procedure;
 
 struct AneModel {
-    /* Source-artifact keepalives. The framework reads MIL + weights at
-     * compile time (from the temp-dir files we materialize) and bakes the
-     * lowered program into aned's cache, so these bytes are not referenced
-     * at eval. We nonetheless retain them for the model's lifetime as a
-     * deliberate belt-and-suspenders against any framework version that
-     * holds an unretained reference into the source NSData. Never read
-     * directly by the bridge — do not mistake them for dead fields. */
-    NSData* mil_data;
-    NSData* weights_data;
-    NSMutableArray* extra_weights_data; /* multi-blob variant for open_ex */
+    /* The MIL and weights the program was built from. Kept alive in case the
+     * framework holds an unretained reference; never read by the bridge. File
+     * contents are memory-mapped, so this costs address space, not memory. */
+    NSArray* sources;
     id descriptor;
     id in_memory_model;
     id xpc_model; /* `_ANEModel` from `+modelWithCacheURLIdentifier:` — NSSecureCoding-conformant;
                      used for XPC-bound paths like chain dispatch. */
     id client;
-    bool is_secondary_instance; /* shares in_memory_model with primary; do not unload/release on
-                                   close */
-    /* `Model` is `Send + Sync` on the Rust side and shared via `Arc`, so
-     * the two fields that change after open — `perf_stats_mask` (via
-     * `ane_model_set_perf_stats_mask`) and `loaded` (via
-     * `ane_model_unload`) — can be written from one thread while another
-     * reads them. Make them atomic so those `&self` mutators are not a
-     * data race; the underlying objc message is serialized by the
-     * framework. Every other field is write-once before publication. */
+    bool is_secondary_instance; /* shares in_memory_model with its source, which unloads it */
+    /* `Model` is `Send + Sync` on the Rust side, so the two fields that change
+     * after open are atomic. Every other field is written once, before the
+     * model is published. */
     atomic_uint perf_stats_mask;
-    /* `temp_dir` is `NSTemporaryDirectory()/<hex_id>/` populated with
-     * `model.mil` + `weights/weight.bin`. `_ANECompiler` reads those
-     * files (its `ANECCompile()` log shows the path it consults), so
-     * the materialization is required on the cold-compile path. On a
-     * cache hit we skip both fields, since `loadWithQoS:` does not
-     * touch the directory. */
-    NSString* hex_id;
-    NSString* temp_dir;
+    atomic_bool loaded; /* true from a successful load until the unload */
+    NSString* hex_id;   /* content hash of MIL + weights; the compile cache key */
     AneQoS compile_qos;
-    bool cache_hit;     /* set when `compiledModelExists` short-circuited compile */
-    atomic_bool loaded; /* set after a successful loadWithQoS:; gates unloadWithQoS: */
+    bool cache_hit;
 
-    int32_t num_inputs;
-    int32_t num_outputs;
-    OwnedSpec* input_specs;
-    OwnedSpec* output_specs;
-
-    /* Public-facing view (filled with name/shape pointers into OwnedSpec). */
-    AneTensorSpec* input_view;
-    AneTensorSpec* output_view;
-
-    /* Resident state tensors (MLState). A third tensor category alongside
-     * inputs/outputs; populated once the framework's state list is parsed.
-     * A model with no states reports 0 cleanly —
-     * `calloc` zeroes these. */
-    int32_t num_states;
-    OwnedSpec* state_specs;
-    AneTensorSpec* state_view;
-
-    int32_t num_procedures;
-    ProcSpecs* extra_procs; /* length = num_procedures - 1 (procs 1..N) */
+    Procedure* procs; /* procs[0] is "main" */
+    int32_t num_procs;
 };
 
-static void free_owned_specs(OwnedSpec* specs, int32_t n);
-
-static void free_proc_specs(ProcSpecs* p) {
-    if (!p) {
-        return;
-    }
-    free_owned_specs(p->input_specs, p->num_inputs);
-    free_owned_specs(p->output_specs, p->num_outputs);
-    free_owned_specs(p->state_specs, p->num_states);
-    free(p->input_view);
-    free(p->output_view);
-    free(p->state_view);
-}
-
-static void free_owned_specs(OwnedSpec* specs, int32_t n) {
-    if (!specs) {
-        return;
-    }
-    for (int32_t i = 0; i < n; i++) {
-        free(specs[i].name);
-        free(specs[i].shape);
-    }
-    free(specs);
-}
-
-/* Map framework dtype strings to our AneDtype. Returns 0 on unknown or
- * non-string input. Type-checks `s` before sending NSString selectors;
- * a future framework version could legally store something else under
- * the `Type` key, and we must not crash on it. */
+/* The framework reports dtypes by name. Returns 0 for a name we do not support
+ * or a value that is not a string. */
 static AneDtype parse_dtype_string(id s) {
-    if (![s isKindOfClass:[NSString class]]) {
-        // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): 0 is the documented "unknown dtype" sentinel
-        return (AneDtype)0;
-    }
-    NSString* ns = (NSString*)s;
-    if ([ns isEqualToString:@"Float32"]) {
-        return ANE_DTYPE_FP32;
-    }
-    if ([ns isEqualToString:@"Float16"]) {
-        return ANE_DTYPE_FP16;
-    }
-    if ([ns isEqualToString:@"Int32"]) {
-        return ANE_DTYPE_INT32;
-    }
-    if ([ns isEqualToString:@"Int64"]) {
-        return ANE_DTYPE_INT64;
-    }
-    if ([ns isEqualToString:@"UInt8"]) {
-        return ANE_DTYPE_UINT8;
-    }
-    if ([ns isEqualToString:@"Int8"]) {
-        return ANE_DTYPE_INT8;
+    if ([s isKindOfClass:[NSString class]]) {
+        NSString* ns = (NSString*)s;
+        if ([ns isEqualToString:@"Float32"]) {
+            return ANE_DTYPE_FP32;
+        }
+        if ([ns isEqualToString:@"Float16"]) {
+            return ANE_DTYPE_FP16;
+        }
+        if ([ns isEqualToString:@"Int32"]) {
+            return ANE_DTYPE_INT32;
+        }
+        if ([ns isEqualToString:@"Int64"]) {
+            return ANE_DTYPE_INT64;
+        }
+        if ([ns isEqualToString:@"UInt8"]) {
+            return ANE_DTYPE_UINT8;
+        }
+        if ([ns isEqualToString:@"Int8"]) {
+            return ANE_DTYPE_INT8;
+        }
     }
     // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): 0 is the documented "unknown dtype" sentinel
     return (AneDtype)0;
 }
 
-/* Strip the framework's "@output" suffix from output tensor names so
- * users see the same name the MIL declared. Returns NULL if the input
- * isn't an NSString — caller must check. */
-static char* dup_name_clean(id nsname) {
-    if (![nsname isKindOfClass:[NSString class]]) {
-        return NULL;
+/* Copy a tensor name, without the "@output" suffix the framework appends, so
+ * users see the name the MIL declared. */
+static char* copy_port_name(NSString* name) {
+    if ([name hasSuffix:@"@output"]) {
+        name = [name substringToIndex:name.length - 7];
     }
-    NSString* clean = (NSString*)nsname;
-    if ([clean hasSuffix:@"@output"]) {
-        clean = [clean substringToIndex:clean.length - 7];
-    }
-    const char* u = [clean UTF8String];
-    return u ? strdup(u) : NULL;
+    const char* utf8 = [name UTF8String];
+    return utf8 ? strdup(utf8) : NULL;
 }
 
-/* Build OwnedSpec[] + AneTensorSpec[] from a NetworkStatusList entry's
- * LiveInputList/LiveOutputList NSArray of dicts. Each dict has keys
- * Name, Type, Batches, Channels, Depth, Height, Width. */
-static AneStatus build_specs_from_live_list(NSArray* live, int32_t n, OwnedSpec** out_owned,
-                                            AneTensorSpec** out_view) {
-    OwnedSpec* o = (OwnedSpec*)calloc((size_t)(n > 0 ? n : 1), sizeof(OwnedSpec));
-    AneTensorSpec* v = (AneTensorSpec*)calloc((size_t)(n > 0 ? n : 1), sizeof(AneTensorSpec));
-    if (!o || !v) {
-        free(o);
-        free(v);
+/* `dict[key]`, or nil if `dict` is not a dictionary. */
+static id lookup(id dict, NSString* key) {
+    return [dict isKindOfClass:[NSDictionary class]] ? ((NSDictionary*)dict)[key] : nil;
+}
+
+/* Read a positive integer. False if it is missing, not a number, or below 1. */
+static bool read_positive(NSDictionary* entry, NSString* key, size_t* out) {
+    id value = entry[key];
+    if (![value isKindOfClass:[NSNumber class]]) {
+        return false;
+    }
+    long long n = [(NSNumber*)value longLongValue];
+    if (n < 1) {
+        return false;
+    }
+    *out = (size_t)n;
+    return true;
+}
+
+/* True if `count` items of `stride` bytes fit in `limit` bytes. */
+static bool fits(size_t count, size_t stride, size_t limit) {
+    size_t total = 0;
+    return !__builtin_mul_overflow(count, stride, &total) && total <= limit;
+}
+
+/* Read the strides and check that they nest: rows fit in planes, planes in
+ * depth slices, slices in batches. From here on every element of the tensor is
+ * known to lie inside `surface_nbytes`, and no size below it can overflow. */
+static AneStatus parse_layout(NSDictionary* entry, const Port* port, AneTensorLayout* layout) {
+    if (!read_positive(entry, @"RowStride", &layout->row_stride) ||
+        !read_positive(entry, @"PlaneStride", &layout->plane_stride) ||
+        !read_positive(entry, @"DepthStride", &layout->depth_stride) ||
+        !read_positive(entry, @"BatchStride", &layout->batch_stride)) {
+        set_last_error("port has a missing or non-positive stride");
+        return ANE_ERR_INTERNAL;
+    }
+    if (port->row_nbytes > layout->row_stride ||
+        !fits(port->height, layout->row_stride, layout->plane_stride) ||
+        !fits(port->planes, layout->plane_stride, layout->depth_stride) ||
+        !fits(port->depth, layout->depth_stride, layout->batch_stride) ||
+        __builtin_mul_overflow(port->batches, layout->batch_stride, &layout->surface_nbytes)) {
+        set_last_error("port has overlapping or overflowing strides");
+        return ANE_ERR_INTERNAL;
+    }
+    return ANE_OK;
+}
+
+/* Parse one LiveInputList / LiveOutputList entry. The dictionary comes from a
+ * private framework that may change shape, so nothing in it is trusted: every
+ * value is type-checked before it is sent a message. */
+static AneStatus parse_port(id entry_id, Port* port) {
+    if (![entry_id isKindOfClass:[NSDictionary class]]) {
+        set_last_error("port is not a dictionary");
+        return ANE_ERR_INTERNAL;
+    }
+    NSDictionary* entry = (NSDictionary*)entry_id;
+    id name = entry[@"Name"];
+    id type = entry[@"Type"];
+    size_t width = 0;
+    size_t channels = 0;
+    size_t interleave = 0;
+    if (![name isKindOfClass:[NSString class]] || !type ||
+        !read_positive(entry, @"Batches", &port->batches) ||
+        !read_positive(entry, @"Depth", &port->depth) ||
+        !read_positive(entry, @"Channels", &channels) ||
+        !read_positive(entry, @"Interleave", &interleave) ||
+        !read_positive(entry, @"Height", &port->height) ||
+        !read_positive(entry, @"Width", &width)) {
+        set_last_error("port has a missing, mistyped or non-positive Name, Type or dimension");
+        return ANE_ERR_INTERNAL;
+    }
+    AneDtype dtype = parse_dtype_string(type);
+    if (dtype == 0) {
+        set_last_error("port has an unsupported dtype");
+        return ANE_ERR_UNSUPPORTED;
+    }
+    if (channels % interleave != 0) {
+        set_last_error("port interleaves %zu channels by %zu", channels, interleave);
+        return ANE_ERR_UNSUPPORTED;
+    }
+    port->planes = channels / interleave;
+    port->spec.layout.interleave = interleave;
+    if (__builtin_mul_overflow(width, interleave, &port->row_nbytes) ||
+        __builtin_mul_overflow(port->row_nbytes, ane_dtype_size(dtype), &port->row_nbytes)) {
+        set_last_error("port has a row size that overflows");
+        return ANE_ERR_INTERNAL;
+    }
+    AneStatus s = parse_layout(entry, port, &port->spec.layout);
+    if (s != ANE_OK) {
+        return s;
+    }
+    port->nbytes = port->batches * port->depth * port->planes * port->height * port->row_nbytes;
+
+    int32_t rank = 0;
+    port->shape[rank++] = (int64_t)port->batches;
+    if (port->depth > 1) {
+        port->shape[rank++] = (int64_t)port->depth;
+    }
+    port->shape[rank++] = (int64_t)channels;
+    port->shape[rank++] = (int64_t)port->height;
+    port->shape[rank++] = (int64_t)width;
+    port->spec.name = copy_port_name((NSString*)name);
+    port->spec.dtype = dtype;
+    port->spec.rank = rank;
+    port->spec.shape = port->shape;
+    return ANE_OK;
+}
+
+static void free_port_list(PortList* list) {
+    for (int32_t i = 0; i < list->count; i++) {
+        // NOLINTNEXTLINE(performance-no-int-to-ptr): drop the public view's const; we strdup'd it
+        free((void*)(uintptr_t)list->ports[i].spec.name);
+    }
+    free(list->ports);
+    [list->symbols release];
+    *list = (PortList){0};
+}
+
+/* Parse a whole list, or fail. The caller frees `out` in either case. */
+static AneStatus parse_port_list(id list_id, PortList* out) {
+    if (![list_id isKindOfClass:[NSArray class]]) {
+        set_last_error("LiveInputList/LiveOutputList missing or not an array");
+        return ANE_ERR_INTERNAL;
+    }
+    NSArray* list = (NSArray*)list_id;
+    out->ports = (Port*)calloc(list.count + 1, sizeof(Port));
+    if (!out->ports) {
+        set_last_error("oom");
         return ANE_ERR_OOM;
     }
-    for (int32_t i = 0; i < n; i++) {
-        id d_id = live[(NSUInteger)i];
-        if (![d_id isKindOfClass:[NSDictionary class]]) {
-            free_owned_specs(o, i);
-            free(v);
-            set_last_error("LiveList[%d] not a dict", i);
-            return ANE_ERR_INTERNAL;
-        }
-        NSDictionary* d = (NSDictionary*)d_id;
-        id name = d[@"Name"];
-        id type = d[@"Type"];
-        id batch = d[@"Batches"];
-        id chan = d[@"Channels"];
-        id depth = d[@"Depth"];
-        id h = d[@"Height"];
-        id w = d[@"Width"];
-        if (!name || !type || !batch || !chan || !depth || !h || !w) {
-            free_owned_specs(o, i);
-            free(v);
-            set_last_error("LiveList[%d] missing Name/Type/dim key", i);
-            return ANE_ERR_INTERNAL;
-        }
-        /* Type-check every value before sending selectors. A future
-         * framework version could put non-string Names or non-number
-         * dims under the same keys; the parser must reject cleanly
-         * rather than throw NSInvalidArgumentException. */
-        if (![name isKindOfClass:[NSString class]]) {
-            free_owned_specs(o, i);
-            free(v);
-            set_last_error("LiveList[%d] Name not a string", i);
-            return ANE_ERR_INTERNAL;
-        }
-        if (![batch isKindOfClass:[NSNumber class]] || ![chan isKindOfClass:[NSNumber class]] ||
-            ![depth isKindOfClass:[NSNumber class]] || ![h isKindOfClass:[NSNumber class]] ||
-            ![w isKindOfClass:[NSNumber class]]) {
-            free_owned_specs(o, i);
-            free(v);
-            set_last_error("LiveList[%d] non-numeric dim", i);
-            return ANE_ERR_INTERNAL;
-        }
-        AneDtype dt = parse_dtype_string(type);
-        if (dt == 0) {
-            free_owned_specs(o, i);
-            free(v);
-            set_last_error("LiveList[%d] unsupported/non-string dtype", i);
-            return ANE_ERR_UNSUPPORTED;
-        }
-        /* Compose a 4-D NCHW shape, expanding to 5-D NCDHW when depth>1.
-         * This mirrors how the framework canonicalizes ANE tensor
-         * layout — we don't recover the user's original MIL rank, but
-         * the bytes are exact. */
-        int64_t bz = [(NSNumber*)batch longLongValue];
-        int64_t cz = [(NSNumber*)chan longLongValue];
-        int64_t dz = [(NSNumber*)depth longLongValue];
-        int64_t hz = [(NSNumber*)h longLongValue];
-        int64_t wz = [(NSNumber*)w longLongValue];
-        /* Every reported dim must be positive — depth=1 is the
-         * canonical "no third spatial axis" value, but anything <1
-         * is malformed framework output. Reject up front rather
-         * than letting the rank-selection branch silently drop a
-         * negative depth from the shape. */
-        if (bz < 1 || cz < 1 || dz < 1 || hz < 1 || wz < 1) {
-            free_owned_specs(o, i);
-            free(v);
-            set_last_error("LiveList[%d] non-positive dimension", i);
-            return ANE_ERR_INTERNAL;
-        }
-        int32_t rank = 0;
-        int64_t shape[5];
-        if (dz > 1) {
-            rank = 5;
-            shape[0] = bz;
-            shape[1] = cz;
-            shape[2] = dz;
-            shape[3] = hz;
-            shape[4] = wz;
-        } else {
-            rank = 4;
-            shape[0] = bz;
-            shape[1] = cz;
-            shape[2] = hz;
-            shape[3] = wz;
-        }
-        /* Byte count via checked mul. */
-        size_t elt = ane_dtype_size(dt);
-        size_t nbytes = elt;
-        for (int32_t k = 0; k < rank; k++) {
-            if (shape[k] <= 0) {
-                free_owned_specs(o, i);
-                free(v);
-                set_last_error("LiveList[%d] non-positive dim", i);
-                return ANE_ERR_INTERNAL;
-            }
-            size_t dim = (size_t)shape[k];
-            if (dim != 0 && nbytes > SIZE_MAX / dim) {
-                free_owned_specs(o, i);
-                free(v);
-                set_last_error("LiveList[%d] nbytes overflows", i);
-                return ANE_ERR_INTERNAL;
-            }
-            nbytes *= dim;
-        }
-        o[i].name = dup_name_clean(name);
-        o[i].dtype = dt;
-        o[i].rank = rank;
-        o[i].shape = (int64_t*)calloc((size_t)rank, sizeof(int64_t));
-        if (!o[i].shape) {
-            free_owned_specs(o, i + 1);
-            free(v);
-            return ANE_ERR_OOM;
-        }
-        memcpy(o[i].shape, shape, (size_t)rank * sizeof(int64_t));
-        o[i].nbytes = nbytes;
-        v[i].name = o[i].name;
-        v[i].dtype = o[i].dtype;
-        v[i].rank = o[i].rank;
-        v[i].shape = o[i].shape;
-    }
-    *out_owned = o;
-    *out_view = v;
-    return ANE_OK;
-}
-
-/* Lower half of the schema-derivation path: given the framework's
- * `modelAttributes` dict already in hand, walk the
- * NetworkStatusList → procedure → LiveInputList / LiveOutputList
- * chain and populate `m`'s spec arrays. Split out so the fuzz
- * harness can construct adversarial dicts and call this directly. */
-static AneStatus derive_specs_from_attrs_dict(id attrs_id, AneModel* m) {
-    if (!attrs_id || ![attrs_id isKindOfClass:[NSDictionary class]]) {
-        set_last_error("modelAttributes missing or wrong type");
-        return ANE_ERR_INTERNAL;
-    }
-    NSDictionary* attrs = (NSDictionary*)attrs_id;
-    id nsl_id = attrs[@"NetworkStatusList"];
-    if (!nsl_id || ![nsl_id isKindOfClass:[NSArray class]]) {
-        set_last_error("NetworkStatusList missing or wrong type");
-        return ANE_ERR_INTERNAL;
-    }
-    NSArray* nsl = (NSArray*)nsl_id;
-    if (nsl.count == 0) {
-        set_last_error("NetworkStatusList empty");
-        return ANE_ERR_INTERNAL;
-    }
-    id proc_id = nsl[0]; /* procedure 0 = "main" */
-    if (![proc_id isKindOfClass:[NSDictionary class]]) {
-        set_last_error("NetworkStatusList[0] not a dict");
-        return ANE_ERR_INTERNAL;
-    }
-    NSDictionary* proc = (NSDictionary*)proc_id;
-    id lin_id = proc[@"LiveInputList"];
-    id lout_id = proc[@"LiveOutputList"];
-    if (!lin_id || !lout_id || ![lin_id isKindOfClass:[NSArray class]] ||
-        ![lout_id isKindOfClass:[NSArray class]]) {
-        set_last_error("LiveInputList/LiveOutputList missing or wrong type");
-        return ANE_ERR_INTERNAL;
-    }
-    NSArray* lin = (NSArray*)lin_id;
-    NSArray* lout = (NSArray*)lout_id;
-    int32_t nin = (int32_t)lin.count;
-    int32_t nout = (int32_t)lout.count;
-    AneStatus s = build_specs_from_live_list(lin, nin, &m->input_specs, &m->input_view);
-    if (s != ANE_OK) {
-        return s;
-    }
-    /* Record nin before attempting output build so cleanup can free the
-     * allocated input_specs if the output step fails. */
-    m->num_inputs = nin;
-    s = build_specs_from_live_list(lout, nout, &m->output_specs, &m->output_view);
-    if (s != ANE_OK) {
-        return s;
-    }
-    m->num_outputs = nout;
-
-    int32_t n_extra = (int32_t)nsl.count - 1;
-    m->num_procedures = (int32_t)nsl.count;
-    if (n_extra > 0) {
-        m->extra_procs = (ProcSpecs*)calloc((size_t)n_extra, sizeof(ProcSpecs));
-        if (!m->extra_procs) {
-            return ANE_ERR_OOM;
-        }
-        for (int32_t i = 0; i < n_extra; i++) {
-            id extra_proc_id = nsl[(NSUInteger)(i + 1)];
-            if (![extra_proc_id isKindOfClass:[NSDictionary class]]) {
-                continue;
-            }
-            NSDictionary* pd = (NSDictionary*)extra_proc_id;
-            id li = pd[@"LiveInputList"];
-            id lo = pd[@"LiveOutputList"];
-            if (![li isKindOfClass:[NSArray class]] || ![lo isKindOfClass:[NSArray class]]) {
-                continue;
-            }
-            int32_t pnin = (int32_t)((NSArray*)li).count;
-            int32_t pnout = (int32_t)((NSArray*)lo).count;
-            AneStatus ps = build_specs_from_live_list(
-                (NSArray*)li, pnin, &m->extra_procs[i].input_specs, &m->extra_procs[i].input_view);
-            if (ps != ANE_OK) {
-                return ps;
-            }
-            m->extra_procs[i].num_inputs = pnin;
-            ps = build_specs_from_live_list((NSArray*)lo, pnout, &m->extra_procs[i].output_specs,
-                                            &m->extra_procs[i].output_view);
-            if (ps != ANE_OK) {
-                return ps;
-            }
-            m->extra_procs[i].num_outputs = pnout;
+    out->count = (int32_t)list.count;
+    for (int32_t i = 0; i < out->count; i++) {
+        AneStatus s = parse_port(list[(NSUInteger)i], &out->ports[i]);
+        if (s != ANE_OK) {
+            return s;
         }
     }
     return ANE_OK;
 }
 
-/* After loadWithQoS, ask the loaded model for its true schema and
- * populate the AneModel's spec arrays from it. This is the single
- * source of truth — `modelAttributes` is the framework's own view
- * of the model, so we cannot disagree with it. */
-static AneStatus derive_specs_from_attrs(id mdl, AneModel* m) {
-    id attrs_id = ((id(*)(id, SEL))objc_msgSend)(mdl, sel_getUid("modelAttributes"));
-    return derive_specs_from_attrs_dict(attrs_id, m);
+/* Attach the framework's numbering to a parsed list. */
+static AneStatus parse_symbols(id symbols, PortList* list) {
+    if (![symbols isKindOfClass:[NSArray class]] ||
+        [(NSArray*)symbols count] != (NSUInteger)list->count) {
+        set_last_error("ANEFModelProcedures does not number every port");
+        return ANE_ERR_INTERNAL;
+    }
+    list->symbols = [(NSArray*)symbols copy];
+    return ANE_OK;
 }
 
-AneStatus ane_model_open(const AneModelOpenOptions* opts, AneModel** out_model) {
+static AneStatus parse_procedure(id ports, id numbering, Procedure* proc) {
+    AneStatus s = parse_port_list(lookup(ports, @"LiveInputList"), &proc->inputs);
+    if (s == ANE_OK) {
+        s = parse_port_list(lookup(ports, @"LiveOutputList"), &proc->outputs);
+    }
+    if (s == ANE_OK) {
+        s = parse_symbols(lookup(numbering, @"ANEFModelInputSymbolIndexArray"), &proc->inputs);
+    }
+    if (s == ANE_OK) {
+        s = parse_symbols(lookup(numbering, @"ANEFModelOutputSymbolIndexArray"), &proc->outputs);
+    }
+    return s;
+}
+
+static void free_procedures(AneModel* m) {
+    for (int32_t p = 0; p < m->num_procs; p++) {
+        free_port_list(&m->procs[p].inputs);
+        free_port_list(&m->procs[p].outputs);
+    }
+    free(m->procs);
+    m->procs = NULL;
+    m->num_procs = 0;
+}
+
+/* Fill `m->procs` from the framework's `modelAttributes`, the single source of
+ * truth for the schema. On failure the caller still owns `m->procs`. */
+static AneStatus parse_schema(id attributes, AneModel* m) {
+    /* Two lists with one entry per procedure: the ports, and their numbering. */
+    id ports = lookup(attributes, @"NetworkStatusList");
+    id numbering = lookup(lookup(attributes, @"ANEFModelDescription"), @"ANEFModelProcedures");
+    if (![ports isKindOfClass:[NSArray class]] || ![numbering isKindOfClass:[NSArray class]] ||
+        [(NSArray*)ports count] == 0 || [(NSArray*)ports count] != [(NSArray*)numbering count]) {
+        set_last_error("modelAttributes does not describe the model's procedures");
+        return ANE_ERR_INTERNAL;
+    }
+    NSUInteger count = [(NSArray*)ports count];
+    m->procs = (Procedure*)calloc(count, sizeof(Procedure));
+    if (!m->procs) {
+        set_last_error("oom");
+        return ANE_ERR_OOM;
+    }
+    m->num_procs = (int32_t)count;
+    for (NSUInteger p = 0; p < count; p++) {
+        AneStatus s = parse_procedure(((NSArray*)ports)[p], ((NSArray*)numbering)[p], &m->procs[p]);
+        if (s != ANE_OK) {
+            return s;
+        }
+    }
+    return ANE_OK;
+}
+
+static AneStatus parse_loaded_schema(AneModel* m) {
+    return parse_schema(
+        ((id(*)(id, SEL))objc_msgSend)(m->in_memory_model, sel_getUid("modelAttributes")), m);
+}
+
+static bool is_unpadded(const Port* port) {
+    return port->spec.layout.surface_nbytes == port->nbytes;
+}
+
+/* Where the `row`-th row of the dense tensor starts in the surface. */
+static size_t row_offset(const Port* port, size_t row) {
+    const AneTensorLayout* l = &port->spec.layout;
+    size_t h = row % port->height;
+    row /= port->height;
+    size_t p = row % port->planes;
+    row /= port->planes;
+    size_t d = row % port->depth;
+    size_t n = row / port->depth;
+    return (n * l->batch_stride) + (d * l->depth_stride) + (p * l->plane_stride) +
+           (h * l->row_stride);
+}
+
+/* Copy a dense tensor into its padded surface. */
+static void scatter(const Port* port, uint8_t* surface, const uint8_t* dense) {
+    if (is_unpadded(port)) {
+        memcpy(surface, dense, port->nbytes);
+        return;
+    }
+    for (size_t row = 0; row < port->nbytes / port->row_nbytes; row++) {
+        memcpy(surface + row_offset(port, row), dense + (row * port->row_nbytes), port->row_nbytes);
+    }
+}
+
+/* Copy a padded surface out into a dense tensor. */
+static void gather(const Port* port, uint8_t* dense, const uint8_t* surface) {
+    if (is_unpadded(port)) {
+        memcpy(dense, surface, port->nbytes);
+        return;
+    }
+    for (size_t row = 0; row < port->nbytes / port->row_nbytes; row++) {
+        memcpy(dense + (row * port->row_nbytes), surface + row_offset(port, row), port->row_nbytes);
+    }
+}
+
+/* ============================================================
+ * Model open
+ *
+ * Every entry point validates its arguments, builds the framework's model
+ * object, and hands it to the same steps. Each step sets the last error on
+ * failure; the entry point then closes the half-open model.
+ * ============================================================ */
+
+static NSString* const WEIGHT_ROOT = @"@model_path/";
+
+/* The part of a weight name below "@model_path/", or nil if the name is not a
+ * plain path under it. The result is safe to append to a directory. */
+static NSString* weight_relative_path(NSString* name) {
+    if (![name hasPrefix:WEIGHT_ROOT]) {
+        return nil;
+    }
+    NSString* path = [name substringFromIndex:WEIGHT_ROOT.length];
+    // NOLINTNEXTLINE(cppcoreguidelines-init-variables): fast-enumeration loop variable is bound by the `in` clause
+    for (NSString* part in [path componentsSeparatedByString:@"/"]) {
+        if (part.length == 0 || [part isEqualToString:@"."] || [part isEqualToString:@".."]) {
+            return nil;
+        }
+    }
+    return path;
+}
+
+/* Load a blob given either by path or by bytes. Files are memory-mapped: a
+ * model holds its weights open for as long as it lives, and reading them in
+ * would cost their full size in memory for all that time. */
+static AneStatus load_blob(const char* path, const void* bytes, size_t nbytes, NSData** out) {
+    if (!path) {
+        if (!bytes || nbytes == 0) {
+            set_last_error("blob has neither a path nor bytes");
+            return ANE_ERR_INVALID_ARG;
+        }
+        *out = [NSData dataWithBytes:bytes length:nbytes];
+        return ANE_OK;
+    }
+    NSString* file = [NSString stringWithUTF8String:path];
+    if (!file) {
+        set_last_error("path is not valid UTF-8");
+        return ANE_ERR_INVALID_ARG;
+    }
+    NSError* e = nil;
+    *out = [NSData dataWithContentsOfFile:file options:NSDataReadingMappedIfSafe error:&e];
+    if (!*out) {
+        set_phase_error("failed to read file", e);
+        return ANE_ERR_IO;
+    }
+    return ANE_OK;
+}
+
+/* Build the framework's weights dictionary: name -> {offset, data}. */
+static AneStatus load_weights(const AneWeightEntry* entries, int32_t count, NSDictionary** out) {
+    if (count < 0 || (count > 0 && !entries)) {
+        set_last_error("weights: null entries");
+        return ANE_ERR_INVALID_ARG;
+    }
+    NSMutableDictionary* weights = [NSMutableDictionary dictionary];
+    for (int32_t i = 0; i < count; i++) {
+        NSString* name = entries[i].name ? [NSString stringWithUTF8String:entries[i].name] : nil;
+        if (!name || !weight_relative_path(name)) {
+            set_last_error("weight %d: name must be a path under \"@model_path/\"", i);
+            return ANE_ERR_INVALID_ARG;
+        }
+        if (weights[name]) {
+            set_last_error("weight %d: name \"%s\" is used twice", i, entries[i].name);
+            return ANE_ERR_INVALID_ARG;
+        }
+        NSData* data = nil;
+        AneStatus s = load_blob(entries[i].path, entries[i].bytes, entries[i].nbytes, &data);
+        if (s != ANE_OK) {
+            return s;
+        }
+        weights[name] = @{@"offset": @0, @"data": data};
+    }
+    *out = weights;
+    return ANE_OK;
+}
+
+static AneStatus create_model(AneQoS qos, AneModel** out) {
+    AneModel* m = (AneModel*)calloc(1, sizeof(AneModel));
+    if (!m) {
+        set_last_error("oom");
+        return ANE_ERR_OOM;
+    }
+    m->compile_qos = qos ? qos : ANE_QOS_DEFAULT;
+    m->client = make_ane_client();
+    if (!m->client) {
+        free(m);
+        set_last_error("_ANEClient init failed");
+        return ANE_ERR_INTERNAL;
+    }
+    *out = m;
+    return ANE_OK;
+}
+
+/* Build the in-memory program object. Cheap: nothing is compiled yet. */
+static AneStatus create_program(AneModel* m, NSData* mil, NSDictionary* weights, bool is_mil) {
+    m->sources = [@[mil, weights] retain];
+    id descriptor = ((id(*)(Class, SEL, id, id, id))objc_msgSend)(
+        g_AneDescriptorCls, sel_getUid("modelWithMILText:weights:optionsPlist:"), mil, weights,
+        nil);
+    SEL legacy = sel_getUid("modelWithNetworkDescription:weights:optionsPlist:");
+    if (!descriptor && !is_mil && [g_AneDescriptorCls respondsToSelector:legacy]) {
+        descriptor = ((id(*)(Class, SEL, id, id, id))objc_msgSend)(g_AneDescriptorCls, legacy, mil,
+                                                                   weights, nil);
+    }
+    if (!descriptor) {
+        set_last_error("_ANEInMemoryModelDescriptor creation failed");
+        return ANE_ERR_COMPILE;
+    }
+    m->descriptor = [descriptor retain];
+    m->in_memory_model = [((id(*)(Class, SEL, id))objc_msgSend)(
+        g_AneInMemoryCls, sel_getUid("inMemoryModelWithDescriptor:"), descriptor) retain];
+    if (!m->in_memory_model) {
+        set_last_error("_ANEInMemoryModel creation failed");
+        return ANE_ERR_COMPILE;
+    }
+    id hex_id =
+        ((id(*)(id, SEL))objc_msgSend)(m->in_memory_model, sel_getUid("hexStringIdentifier"));
+    if (![hex_id isKindOfClass:[NSString class]] || [(NSString*)hex_id length] < 2) {
+        set_last_error("_ANEInMemoryModel has no hexStringIdentifier");
+        return ANE_ERR_INTERNAL;
+    }
+    m->hex_id = [(NSString*)hex_id retain];
+    return ANE_OK;
+}
+
+/* Whether aned already holds this program compiled. `compiledModelExists` is
+ * private: if a future macOS drops it, we compile every time. */
+static bool is_compiled(const AneModel* m) {
+    SEL exists = sel_getUid("compiledModelExists");
+    return [m->in_memory_model respondsToSelector:exists] &&
+           ((BOOL(*)(id, SEL))objc_msgSend)(m->in_memory_model, exists);
+}
+
+/* Put one input where the compiler looks for it. A blob that came from a file is
+ * copied by the file system, which on APFS shares the blocks instead of writing
+ * them again. */
+static AneStatus place_input(NSString* path, const char* source, NSData* data) {
+    NSFileManager* fm = [NSFileManager defaultManager];
+    NSError* e = nil;
+    BOOL ok = [fm createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+            withIntermediateDirectories:YES
+                             attributes:nil
+                                  error:&e];
+    if (ok && source) {
+        NSString* file = [NSString stringWithUTF8String:source];
+        assert(file); /* load_blob read it by this name */
+        ok = [fm copyItemAtPath:[file stringByResolvingSymlinksInPath] toPath:path error:&e];
+    } else if (ok) {
+        ok = [data writeToFile:path options:NSDataWritingAtomic error:&e];
+    }
+    if (!ok) {
+        set_phase_error("failed to write compiler input", e);
+        return ANE_ERR_IO;
+    }
+    return ANE_OK;
+}
+
+static AneStatus place_inputs(NSString* dir, const AneModelOpenOptionsEx* opts, NSData* mil,
+                              NSDictionary* weights) {
+    const char* mil_path = opts->mil_path;
+    AneStatus s = place_input([dir stringByAppendingPathComponent:@"model.mil"], mil_path, mil);
+    for (int32_t i = 0; s == ANE_OK && i < opts->n_weights; i++) {
+        const AneWeightEntry* entry = &opts->weights[i];
+        NSString* name = [NSString stringWithUTF8String:entry->name];
+        NSString* relative = name ? weight_relative_path(name) : nil;
+        assert(relative); /* load_weights checked every name */
+        NSString* path = [dir stringByAppendingPathComponent:relative];
+        s = place_input(path, entry->path, weights[name][@"data"]);
+    }
+    return s;
+}
+
+/* Compile from NSTemporaryDirectory()/<hex_id>/, which the compiler both reads
+ * its inputs from and writes its outputs to. aned caches the result, so the
+ * directory is only needed while the compiler runs. */
+static AneStatus compile_in_temp_dir(AneModel* m, const AneModelOpenOptionsEx* opts, NSData* mil,
+                                     NSDictionary* weights) {
+    NSFileManager* fm = [NSFileManager defaultManager];
+    NSString* dir = [NSTemporaryDirectory() stringByAppendingPathComponent:m->hex_id];
+    [fm removeItemAtPath:dir error:nil]; /* left behind if a compile was killed */
+    AneStatus s = place_inputs(dir, opts, mil, weights);
+    if (s == ANE_OK) {
+        NSError* e = nil;
+        BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, NSError**))objc_msgSend)(
+            m->in_memory_model, sel_getUid("compileWithQoS:options:error:"),
+            (unsigned int)m->compile_qos, @{}, &e);
+        if (!ok) {
+            set_phase_error("compile failed", e);
+            s = ANE_ERR_COMPILE;
+        }
+    }
+    [fm removeItemAtPath:dir error:nil];
+    return s;
+}
+
+/* Take the lock that serializes compiles of one program across threads and
+ * processes, which would otherwise share — and each delete — one directory.
+ * Closing the descriptor releases it, even if the process dies. Lock files are
+ * never removed, so programs share 256 of them, by the first byte of the hash. */
+static int lock_compile(NSString* hex_id) {
+    NSString* name = [NSString stringWithFormat:@"ane-bridge-%@.lock", [hex_id substringToIndex:2]];
+    NSString* path = [NSTemporaryDirectory() stringByAppendingPathComponent:name];
+    int fd = open([path fileSystemRepresentation], O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    while (fd >= 0 && flock(fd, LOCK_EX) != 0) {
+        if (errno != EINTR) {
+            close(fd);
+            return -1;
+        }
+    }
+    return fd;
+}
+
+/* Compile unless aned has the program cached: a compile can take tens of
+ * seconds and would reproduce the cached result. */
+static AneStatus compile_once(AneModel* m, const AneModelOpenOptionsEx* opts, NSData* mil,
+                              NSDictionary* weights) {
+    m->cache_hit = is_compiled(m);
+    if (m->cache_hit) {
+        return ANE_OK;
+    }
+    int lock = lock_compile(m->hex_id);
+    if (lock < 0) {
+        set_last_error("failed to lock the compile directory: errno %d", errno);
+        return ANE_ERR_IO;
+    }
+    /* Someone else may have compiled it while we waited for the lock. */
+    m->cache_hit = is_compiled(m);
+    AneStatus s = m->cache_hit ? ANE_OK : compile_in_temp_dir(m, opts, mil, weights);
+    close(lock);
+    return s;
+}
+
+/* An `_ANEInMemoryModel` loads and unloads itself; an `_ANEModel` opened from a
+ * file goes through the client. Both pairs of selectors take the same QoS. */
+static AneStatus load_program(AneModel* m) {
+    SEL own = sel_getUid("loadWithQoS:options:error:");
+    unsigned int qos = (unsigned int)m->compile_qos;
+    NSError* e = nil;
+    BOOL ok = NO;
+    if ([m->in_memory_model respondsToSelector:own]) {
+        ok = ((BOOL(*)(id, SEL, unsigned int, id, NSError**))objc_msgSend)(m->in_memory_model, own,
+                                                                           qos, @{}, &e);
+    } else {
+        ok = ((BOOL(*)(id, SEL, id, id, unsigned int, NSError**))objc_msgSend)(
+            m->client, sel_getUid("loadModel:options:qos:error:"), m->in_memory_model, @{}, qos,
+            &e);
+    }
+    if (!ok) {
+        set_phase_error("load failed", e);
+        return ANE_ERR_LOAD;
+    }
+    atomic_store(&m->loaded, true);
+    return ANE_OK;
+}
+
+static AneStatus unload_program(AneModel* m) {
+    /* Whoever flips `loaded` does the unload, so it happens at most once. */
+    if (!atomic_exchange(&m->loaded, false)) {
+        set_last_error("model is not loaded");
+        return ANE_ERR_INVALID_ARG;
+    }
+    SEL own = sel_getUid("unloadWithQoS:error:");
+    unsigned int qos = (unsigned int)m->compile_qos;
+    NSError* e = nil;
+    BOOL ok = NO;
+    if ([m->in_memory_model respondsToSelector:own]) {
+        ok = ((BOOL(*)(id, SEL, unsigned int, NSError**))objc_msgSend)(m->in_memory_model, own, qos,
+                                                                       &e);
+    } else {
+        ok = ((BOOL(*)(id, SEL, id, id, unsigned int, NSError**))objc_msgSend)(
+            m->client, sel_getUid("unloadModel:options:qos:error:"), m->in_memory_model, @{}, qos,
+            &e);
+    }
+    if (!ok) {
+        set_phase_error("unload failed", e);
+        return ANE_ERR_INTERNAL;
+    }
+    return ANE_OK;
+}
+
+/* Try to get the `_ANEModel` handle that chain dispatch sends to aned. aned
+ * refuses unentitled processes, so failure is normal and leaves it nil. */
+static void attach_xpc_model(AneModel* m) {
+    SEL ctor = sel_getUid("modelWithCacheURLIdentifier:");
+    if (![g_AneModelCls respondsToSelector:ctor]) {
+        return;
+    }
+    id handle = ((id(*)(Class, SEL, id))objc_msgSend)(g_AneModelCls, ctor, m->hex_id);
+    if (handle && ((BOOL(*)(id, SEL, id, id, unsigned int, NSError**))objc_msgSend)(
+                      m->client, sel_getUid("loadModel:options:qos:error:"), handle, @{},
+                      (unsigned int)m->compile_qos, NULL)) {
+        m->xpc_model = [handle retain];
+    }
+}
+
+AneStatus ane_model_open_ex(const AneModelOpenOptionsEx* opts, AneModel** out_model) {
     clear_last_error();
-    if (!opts || !out_model || !opts->mil_path || !opts->weights_path) {
-        set_last_error("ane_model_open: invalid args");
+    if (!opts || !out_model) {
+        set_last_error("ane_model_open_ex: null arg");
         return ANE_ERR_INVALID_ARG;
     }
     if (!ane_private_load()) {
         set_last_error("AppleNeuralEngine framework not loadable");
         return ANE_ERR_UNSUPPORTED;
     }
-
     @autoreleasepool {
-        NSString* milPath = [NSString stringWithUTF8String:opts->mil_path];
-        NSString* wtsPath = [NSString stringWithUTF8String:opts->weights_path];
-        if (!milPath || !wtsPath) {
-            set_last_error("model path is not valid UTF-8");
-            return ANE_ERR_INVALID_ARG;
+        NSData* mil = nil;
+        NSDictionary* weights = nil;
+        AneModel* m = NULL;
+        AneStatus s = load_blob(opts->mil_path, opts->mil_bytes, opts->mil_nbytes, &mil);
+        if (s == ANE_OK) {
+            s = load_weights(opts->weights, opts->n_weights, &weights);
         }
-        NSData* mil = [NSData dataWithContentsOfFile:milPath];
-        NSData* wts = [NSData dataWithContentsOfFile:wtsPath];
-        if (!mil) {
-            set_last_error("failed to read MIL: %s", opts->mil_path);
-            return ANE_ERR_IO;
+        if (s == ANE_OK) {
+            s = create_model(opts->compile_qos, &m);
         }
-        if (!wts) {
-            set_last_error("failed to read weights: %s", opts->weights_path);
-            return ANE_ERR_IO;
+        if (s == ANE_OK) {
+            s = create_program(m, mil, weights, opts->is_mil_model);
         }
-
-        AneModel* m = (AneModel*)calloc(1, sizeof(AneModel));
-        if (!m) {
-            set_last_error("oom");
-            return ANE_ERR_OOM;
+        if (s == ANE_OK) {
+            s = compile_once(m, opts, mil, weights);
         }
-        m->mil_data = [mil retain];
-        m->weights_data = [wts retain];
-        m->compile_qos = opts->compile_qos ? opts->compile_qos : ANE_QOS_DEFAULT;
-        /* num_inputs/num_outputs and the spec arrays are derived from
-         * the framework after loadWithQoS:; see derive_specs_from_attrs. */
-
-        NSDictionary* wdict = @{@"@model_path/weights/weight.bin": @{@"offset": @0, @"data": wts}};
-        m->descriptor = ((id(*)(Class, SEL, id, id, id))objc_msgSend)(
-            g_AneDescriptorCls, sel_getUid("modelWithMILText:weights:optionsPlist:"), mil, wdict,
-            nil);
-        if (!m->descriptor) {
+        if (s == ANE_OK) {
+            s = load_program(m);
+        }
+        if (s == ANE_OK) {
+            s = parse_loaded_schema(m);
+        }
+        if (s != ANE_OK) {
             ane_model_close(m);
-            set_last_error("_ANEInMemoryModelDescriptor creation failed");
-            return ANE_ERR_COMPILE;
+            return s;
         }
-        [m->descriptor retain];
-
-        m->in_memory_model = ((id(*)(Class, SEL, id))objc_msgSend)(
-            g_AneInMemoryCls, sel_getUid("inMemoryModelWithDescriptor:"), m->descriptor);
-        if (!m->in_memory_model) {
-            ane_model_close(m);
-            set_last_error("_ANEInMemoryModel creation failed");
-            return ANE_ERR_COMPILE;
-        }
-        [m->in_memory_model retain];
-
-        NSError* e = nil;
-
-        /* aned caches the lowered ANE program keyed by the descriptor's
-         * content hash (`hexStringIdentifier`). When `compiledModelExists`
-         * returns YES, calling `compileWithQoS:` again still pays the full
-         * lowering cost (~tens of seconds on large graphs) but produces no
-         * new artifact — `loadWithQoS:` on its own reuses the cached
-         * lowering and returns in milliseconds. Skip compile on cache hit.
-         *
-         * The cache lives in aned daemon state, so it survives across
-         * processes but not aned restarts or its (opaque) eviction policy.
-         * On miss we fall through to the normal compile path.
-         *
-         * `compiledModelExists` is a private-framework selector. Guard the
-         * call with `respondsToSelector:` so that a future macOS that
-         * renames or removes it falls back to a normal compile rather
-         * than crashing in `objc_msgSend` with `doesNotRecognizeSelector:`. */
-        SEL exists_sel = sel_getUid("compiledModelExists");
-        BOOL cache_hit = NO;
-        if ([m->in_memory_model respondsToSelector:exists_sel]) {
-            cache_hit = ((BOOL(*)(id, SEL))objc_msgSend)(m->in_memory_model, exists_sel);
-        }
-        m->cache_hit = cache_hit ? true : false;
-
-        if (!cache_hit) {
-            /* `_ANECompiler` reads the program text + weights from
-             * `NSTemporaryDirectory()/<hex_id>/{model.mil,
-             * weights/weight.bin}` (its `ANECCompile()` failure log
-             * shows the path it consults). Materialize only on the
-             * compile path — `loadWithQoS:` does not read from disk,
-             * so a warm open skips this I/O entirely. */
-            id hxid = ((id(*)(id, SEL))objc_msgSend)(m->in_memory_model,
-                                                     sel_getUid("hexStringIdentifier"));
-            m->hex_id = [hxid retain];
-            m->temp_dir =
-                [[NSTemporaryDirectory() stringByAppendingPathComponent:m->hex_id] retain];
-            NSFileManager* fm = [NSFileManager defaultManager];
-            NSError* fserr = nil;
-            if (![fm createDirectoryAtPath:[m->temp_dir stringByAppendingPathComponent:@"weights"]
-                    withIntermediateDirectories:YES
-                                     attributes:nil
-                                          error:&fserr]) {
-                ane_model_close(m);
-                set_last_error("failed to create temp dir: %s",
-                               fserr ? [[fserr localizedDescription] UTF8String] : "?");
-                return ANE_ERR_IO;
-            }
-            if (![mil writeToFile:[m->temp_dir stringByAppendingPathComponent:@"model.mil"]
-                       atomically:YES]) {
-                ane_model_close(m);
-                set_last_error("failed to write model.mil to temp dir");
-                return ANE_ERR_IO;
-            }
-            if (![wts writeToFile:[m->temp_dir stringByAppendingPathComponent:@"weights/weight.bin"]
-                       atomically:YES]) {
-                ane_model_close(m);
-                set_last_error("failed to write weights to temp dir");
-                return ANE_ERR_IO;
-            }
-
-            BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, NSError**))objc_msgSend)(
-                m->in_memory_model, sel_getUid("compileWithQoS:options:error:"),
-                (unsigned int)m->compile_qos, @{}, &e);
-            if (!ok) {
-                /* Top-level message is usually `_ANECompiler :
-                 * ANECCompile() FAILED`; the underlying error names the
-                 * kind (e.g. `CompilationFailure` for a non-ANE-targetable
-                 * graph). set_phase_error surfaces both. */
-                set_phase_error("compile failed", e);
-                ane_model_close(m);
-                return ANE_ERR_COMPILE;
-            }
-        }
-
-        BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, NSError**))objc_msgSend)(
-            m->in_memory_model, sel_getUid("loadWithQoS:options:error:"),
-            (unsigned int)m->compile_qos, @{}, &e);
-        if (!ok) {
-            set_phase_error("load failed", e);
-            ane_model_close(m);
-            return ANE_ERR_LOAD;
-        }
-        atomic_store(&m->loaded, true);
-
-        /* The loaded model knows its own schema; derive it from the
-         * framework's `modelAttributes` rather than trusting whatever
-         * the caller might have declared. This is the single source
-         * of truth for input/output shapes, names, and dtypes. */
-        AneStatus dst = derive_specs_from_attrs(m->in_memory_model, m);
-        if (dst != ANE_OK) {
-            ane_model_close(m);
-            return dst;
-        }
-
-        m->client = make_ane_client();
-        if (!m->client) {
-            ane_model_close(m);
-            set_last_error("_ANEClient init failed");
-            return ANE_ERR_INTERNAL;
-        }
-
-        /* After a successful compile (or load on a cache hit) the
-         * framework's `aned` cache has a bundle keyed by our
-         * `hexStringIdentifier`. `_ANEModel
-         * +modelWithCacheURLIdentifier:` returns an NSSecureCoding-
-         * conformant handle to that bundle, which is the type the
-         * chain-dispatch XPC encoder expects. The in-memory model is
-         * kept for `doEvaluateDirectWithModel:`; the xpc_model is the
-         * alternate handle for any path that crosses the XPC boundary. */
-        if (!m->hex_id) {
-            id hxid = ((id(*)(id, SEL))objc_msgSend)(m->in_memory_model,
-                                                     sel_getUid("hexStringIdentifier"));
-            if (hxid) {
-                m->hex_id = [hxid retain];
-            }
-        }
-        if (g_AneModelCls && m->hex_id) {
-            SEL s = sel_getUid("modelWithCacheURLIdentifier:");
-            if ([g_AneModelCls respondsToSelector:s]) {
-                id xm = ((id(*)(Class, SEL, id))objc_msgSend)(g_AneModelCls, s, m->hex_id);
-                if (xm) {
-                    /* Load via `_ANEClient.loadModel:` so the daemon
-                     * side associates the cache-derived handle with
-                     * the program loaded by `in_memory_model`. */
-                    NSError* lerr = nil;
-                    BOOL lok = ((BOOL(*)(id, SEL, id, id, unsigned int, NSError**))objc_msgSend)(
-                        m->client, sel_getUid("loadModel:options:qos:error:"), xm, @{},
-                        (unsigned int)m->compile_qos, &lerr);
-                    /* Silently skip when loadModel fails — this happens
-                     * on every unsigned binary because aned demands a
-                     * sandbox extension we can't mint. The xpc_model
-                     * remains nil and chain/new_instance/etc. cleanly
-                     * surface Unsupported when reached. */
-                    if (lok) {
-                        m->xpc_model = [xm retain];
-                    }
-                    (void)lerr;
-                }
-            }
-        }
-
+        attach_xpc_model(m);
         *out_model = m;
         return ANE_OK;
     }
+}
+
+AneStatus ane_model_open(const AneModelOpenOptions* opts, AneModel** out_model) {
+    clear_last_error();
+    if (!opts || !out_model || !opts->mil_path || !opts->weights_path) {
+        set_last_error("ane_model_open: null arg");
+        return ANE_ERR_INVALID_ARG;
+    }
+    const AneWeightEntry weights = {
+        .name = "@model_path/weights/weight.bin",
+        .path = opts->weights_path,
+    };
+    const AneModelOpenOptionsEx ex = {
+        .mil_path = opts->mil_path,
+        .weights = &weights,
+        .n_weights = 1,
+        .compile_qos = opts->compile_qos,
+        .is_mil_model = true,
+    };
+    return ane_model_open_ex(&ex, out_model);
+}
+
+/* `+[_ANEModel <ctor>]` with an optional third argument. Returns nil if the
+ * argument is nil or this macOS lacks the constructor. */
+static id file_model_with(const char* ctor, NSURL* url, NSString* key, id argument) {
+    SEL s = sel_getUid(ctor);
+    if (!argument || ![g_AneModelCls respondsToSelector:s]) {
+        return nil;
+    }
+    return ((id(*)(Class, SEL, id, id, id))objc_msgSend)(g_AneModelCls, s, url, key, argument);
+}
+
+AneStatus ane_model_open_file_ex(const AneModelFileOpenOptionsEx* opts, AneModel** out_model) {
+    clear_last_error();
+    if (!opts || !out_model || !opts->base.model_url) {
+        set_last_error("ane_model_open_file: null arg");
+        return ANE_ERR_INVALID_ARG;
+    }
+    if (!ane_private_load() || !g_AneModelCls) {
+        set_last_error("AppleNeuralEngine framework not loadable");
+        return ANE_ERR_UNSUPPORTED;
+    }
+    @autoreleasepool {
+        const AneModelFileOpenOptions* base = &opts->base;
+        NSURL* url = ane_file_url(base->model_url);
+        NSString* key =
+            base->cache_key ? [NSString stringWithUTF8String:base->cache_key] : @"default";
+        NSString* cache_id = base->cache_url_identifier
+                                 ? [NSString stringWithUTF8String:base->cache_url_identifier]
+                                 : nil;
+        if (!url || !key || (base->cache_url_identifier && !cache_id)) {
+            set_last_error("model path or key is not UTF-8, or names no file");
+            return ANE_ERR_INVALID_ARG;
+        }
+        id program =
+            file_model_with("modelAtURL:key:mpsConstants:", url, key, (id)opts->mps_constants_id);
+        if (!program) {
+            program = file_model_with("modelAtURL:key:modelAttributes:", url, key,
+                                      (id)opts->model_attributes_id);
+        }
+        if (!program) {
+            program = file_model_with(
+                "modelAtURLWithCacheURLIdentifier:key:cacheURLIdentifier:", url, key, cache_id);
+        }
+        if (!program) {
+            program = ((id(*)(Class, SEL, id, id))objc_msgSend)(
+                g_AneModelCls, sel_getUid("modelAtURL:key:"), url, key);
+        }
+        if (!program) {
+            set_last_error("_ANEModel creation failed");
+            return ANE_ERR_LOAD;
+        }
+        AneModel* m = NULL;
+        AneStatus s = create_model(base->compile_qos, &m);
+        if (s != ANE_OK) {
+            return s;
+        }
+        m->in_memory_model = [program retain];
+        s = load_program(m);
+        if (s == ANE_OK) {
+            s = parse_loaded_schema(m);
+        }
+        if (s != ANE_OK) {
+            ane_model_close(m);
+            return s;
+        }
+        *out_model = m;
+        return ANE_OK;
+    }
+}
+
+AneStatus ane_model_open_file(const AneModelFileOpenOptions* opts, AneModel** out_model) {
+    if (!opts) {
+        return ane_model_open_file_ex(NULL, out_model);
+    }
+    const AneModelFileOpenOptionsEx ex = {.base = *opts};
+    return ane_model_open_file_ex(&ex, out_model);
+}
+
+/* The real-time scheduling class is entered per-thread via
+ * `ane_realtime_task_begin`/`_end`, not at open time, so these are
+ * currently thin pass-throughs kept as distinct entry points for the
+ * QoS wiring that will eventually differ. */
+AneStatus ane_model_open_realtime(const AneModelOpenOptions* opts, AneModel** out_model) {
+    return ane_model_open(opts, out_model);
+}
+AneStatus ane_model_open_realtime_ex(const AneModelOpenOptionsEx* opts, AneModel** out_model) {
+    return ane_model_open_ex(opts, out_model);
 }
 
 void ane_model_close(AneModel* m) {
@@ -906,183 +1081,223 @@ void ane_model_close(AneModel* m) {
         return;
     }
     @autoreleasepool {
-        if (m->in_memory_model) {
-            /* Only `unloadWithQoS:` if `loadWithQoS:` actually succeeded.
-             * Calling unload on a never-loaded model returns NO with an
-             * NSError that we'd otherwise log as a misleading "model
-             * unload failed" — exactly the kind of noise that masks a
-             * real failure during partial-open cleanup.
-             *
-             * Secondary instances share the `_ANEInMemoryModel*` with the
-             * primary; only the primary owns the unload. Skip unload AND
-             * the matching retain-balanced release here — the primary's
-             * close drops the final retain. */
-            if (atomic_load(&m->loaded) && !m->is_secondary_instance) {
-                NSError* e = nil;
-                BOOL ok = ((BOOL(*)(id, SEL, unsigned int, NSError**))objc_msgSend)(
-                    m->in_memory_model, sel_getUid("unloadWithQoS:error:"),
-                    (m->compile_qos ? m->compile_qos : ANE_QOS_DEFAULT), &e);
-                if (!ok) {
-                    (void)fprintf(stderr, "ane-bridge: model unload failed: %s\n",
-                                  e ? [[e localizedDescription] UTF8String] : "<no NSError>");
-                }
-            }
-            [m->in_memory_model release];
+        if (atomic_load(&m->loaded) && !m->is_secondary_instance && unload_program(m) != ANE_OK) {
+            (void)fprintf(stderr, "ane-bridge: %s\n", ane_last_error());
         }
-        if (m->descriptor && !m->is_secondary_instance) {
-            [m->descriptor release];
-        }
-        if (m->xpc_model) {
-            [m->xpc_model release];
-        }
-        if (m->client) {
-            [m->client release];
-        }
-        /* temp_dir/hex_id are only set on the cache-miss path; safe to
-         * skip cleanly on warm starts. */
-        if (m->temp_dir) {
-            [[NSFileManager defaultManager] removeItemAtPath:m->temp_dir error:nil];
-            [m->temp_dir release];
-        }
-        if (m->hex_id) {
-            [m->hex_id release];
-        }
-        if (m->mil_data) {
-            [m->mil_data release];
-        }
-        if (m->weights_data) {
-            [m->weights_data release];
-        }
-        if (m->extra_weights_data) {
-            [m->extra_weights_data release];
-        }
-        free_owned_specs(m->input_specs, m->num_inputs);
-        free_owned_specs(m->output_specs, m->num_outputs);
-        free_owned_specs(m->state_specs, m->num_states);
-        free(m->input_view);
-        free(m->output_view);
-        free(m->state_view);
-        if (m->extra_procs) {
-            int32_t n_extra = m->num_procedures > 0 ? m->num_procedures - 1 : 0;
-            for (int32_t i = 0; i < n_extra; i++) {
-                free_proc_specs(&m->extra_procs[i]);
-            }
-            free(m->extra_procs);
-        }
+        [m->in_memory_model release];
+        [m->descriptor release];
+        [m->xpc_model release];
+        [m->client release];
+        [m->hex_id release];
+        [m->sources release];
+        free_procedures(m);
         free(m);
     }
 }
 
+/* ============================================================
+ * Model schema accessors
+ * ============================================================ */
+
+static const Procedure* proc_at(const AneModel* m, int32_t p) {
+    return (m && p >= 0 && p < m->num_procs) ? &m->procs[p] : NULL;
+}
+static const Port* port_at(const PortList* list, int32_t i) {
+    return (i >= 0 && i < list->count) ? &list->ports[i] : NULL;
+}
+static const Port* input_at(const AneModel* m, int32_t p, int32_t i) {
+    const Procedure* proc = proc_at(m, p);
+    return proc ? port_at(&proc->inputs, i) : NULL;
+}
+static const Port* output_at(const AneModel* m, int32_t p, int32_t i) {
+    const Procedure* proc = proc_at(m, p);
+    return proc ? port_at(&proc->outputs, i) : NULL;
+}
+static const Port* state_at(const AneModel* m, int32_t p, int32_t i) {
+    const Procedure* proc = proc_at(m, p);
+    return proc ? port_at(&proc->states, i) : NULL;
+}
+static const AneTensorSpec* spec_of(const Port* port) {
+    return port ? &port->spec : NULL;
+}
+static size_t nbytes_of(const Port* port) {
+    return port ? port->nbytes : 0;
+}
+
+int32_t ane_model_num_procedures(const AneModel* m) {
+    return m ? m->num_procs : 0;
+}
+int32_t ane_model_num_inputs_for_procedure(const AneModel* m, int32_t p) {
+    const Procedure* proc = proc_at(m, p);
+    return proc ? proc->inputs.count : 0;
+}
+int32_t ane_model_num_outputs_for_procedure(const AneModel* m, int32_t p) {
+    const Procedure* proc = proc_at(m, p);
+    return proc ? proc->outputs.count : 0;
+}
+int32_t ane_model_num_states_for_procedure(const AneModel* m, int32_t p) {
+    const Procedure* proc = proc_at(m, p);
+    return proc ? proc->states.count : 0;
+}
+const AneTensorSpec* ane_model_input_spec_for_procedure(const AneModel* m, int32_t p, int32_t i) {
+    return spec_of(input_at(m, p, i));
+}
+const AneTensorSpec* ane_model_output_spec_for_procedure(const AneModel* m, int32_t p, int32_t i) {
+    return spec_of(output_at(m, p, i));
+}
+const AneTensorSpec* ane_model_state_spec_for_procedure(const AneModel* m, int32_t p, int32_t i) {
+    return spec_of(state_at(m, p, i));
+}
+size_t ane_model_input_nbytes_for_procedure(const AneModel* m, int32_t p, int32_t i) {
+    return nbytes_of(input_at(m, p, i));
+}
+size_t ane_model_output_nbytes_for_procedure(const AneModel* m, int32_t p, int32_t i) {
+    return nbytes_of(output_at(m, p, i));
+}
+size_t ane_model_state_nbytes_for_procedure(const AneModel* m, int32_t p, int32_t i) {
+    return nbytes_of(state_at(m, p, i));
+}
+
+/* The plain accessors describe procedure 0, "main". */
 int32_t ane_model_num_inputs(const AneModel* m) {
-    return m ? m->num_inputs : 0;
+    return ane_model_num_inputs_for_procedure(m, 0);
 }
 int32_t ane_model_num_outputs(const AneModel* m) {
-    return m ? m->num_outputs : 0;
+    return ane_model_num_outputs_for_procedure(m, 0);
 }
-
+int32_t ane_model_num_states(const AneModel* m) {
+    return ane_model_num_states_for_procedure(m, 0);
+}
 const AneTensorSpec* ane_model_input_spec(const AneModel* m, int32_t i) {
-    if (!m || i < 0 || i >= m->num_inputs) {
-        return NULL;
-    }
-    return &m->input_view[i];
+    return spec_of(input_at(m, 0, i));
 }
 const AneTensorSpec* ane_model_output_spec(const AneModel* m, int32_t i) {
-    if (!m || i < 0 || i >= m->num_outputs) {
-        return NULL;
-    }
-    return &m->output_view[i];
-}
-size_t ane_model_input_nbytes(const AneModel* m, int32_t i) {
-    if (!m || i < 0 || i >= m->num_inputs) {
-        return 0;
-    }
-    return m->input_specs[i].nbytes;
-}
-size_t ane_model_output_nbytes(const AneModel* m, int32_t i) {
-    if (!m || i < 0 || i >= m->num_outputs) {
-        return 0;
-    }
-    return m->output_specs[i].nbytes;
-}
-
-int32_t ane_model_num_states(const AneModel* m) {
-    return m ? m->num_states : 0;
+    return spec_of(output_at(m, 0, i));
 }
 const AneTensorSpec* ane_model_state_spec(const AneModel* m, int32_t i) {
-    if (!m || i < 0 || i >= m->num_states) {
-        return NULL;
-    }
-    return &m->state_view[i];
+    return spec_of(state_at(m, 0, i));
+}
+size_t ane_model_input_nbytes(const AneModel* m, int32_t i) {
+    return nbytes_of(input_at(m, 0, i));
+}
+size_t ane_model_output_nbytes(const AneModel* m, int32_t i) {
+    return nbytes_of(output_at(m, 0, i));
 }
 size_t ane_model_state_nbytes(const AneModel* m, int32_t i) {
-    if (!m || i < 0 || i >= m->num_states) {
-        return 0;
-    }
-    return m->state_specs[i].nbytes;
+    return nbytes_of(state_at(m, 0, i));
 }
 
 bool ane_model_was_cached(const AneModel* m) {
     return m ? m->cache_hit : false;
 }
 
+static AneStatus create_port_buffer(const Port* port, AneBuffer** out) {
+    if (!port) {
+        set_last_error("tensor index out of range");
+        return ANE_ERR_INVALID_ARG;
+    }
+    return ane_buffer_create(port->spec.layout.surface_nbytes, out);
+}
+AneStatus ane_buffer_create_for_input(const AneModel* m, int32_t idx, AneBuffer** out) {
+    return create_port_buffer(input_at(m, 0, idx), out);
+}
+AneStatus ane_buffer_create_for_output(const AneModel* m, int32_t idx, AneBuffer** out) {
+    return create_port_buffer(output_at(m, 0, idx), out);
+}
+AneStatus ane_buffer_create_for_state(const AneModel* m, int32_t idx, AneBuffer** out) {
+    return create_port_buffer(state_at(m, 0, idx), out);
+}
+
 /* ============================================================
  * Request
  * ============================================================ */
 
+/* The buffer behind one input or output. */
+typedef struct {
+    AneBuffer* bound; /* what the next eval uses: the caller's buffer, or `owned` */
+    AneBuffer* owned; /* created on first use by the byte-copy path */
+} Slot;
+
+/*            begin              finish
+ *   IDLE ───────────▶ RUNNING ─────────▶ DONE
+ *                        ▲                 │
+ *                        └─────────────────┘
+ *                               begin
+ */
+typedef enum {
+    REQUEST_IDLE,
+    REQUEST_RUNNING,
+    REQUEST_DONE,
+} RequestState;
+
 struct AneRequest {
     AneModel* model;
 
-    /* Binding state — one entry per input/output. Either bound (external
-     * buffer ref) or owned (internal fast-path IOSurface). */
-    AneBuffer** input_bound;  /* num_inputs */
-    AneBuffer** output_bound; /* num_outputs */
-    AneBuffer** input_owned;
-    AneBuffer** output_owned;
+    /* The procedure this request runs. Sizes `inputs` and `outputs`. */
+    const Procedure* proc;
+    int32_t procedure_index;
+    Slot* inputs;
+    Slot* outputs;
 
-    /* Resident state bindings — one entry per state slot. A state is
-     * always externally bound (a resident cache is meaningless as a
-     * per-call fast-path copy), so there is no `state_owned` array. The
-     * bound buffer persists and is updated in place across submits. */
-    AneBuffer** state_bound; /* num_states */
-
-    /* Cached index arrays (`@[@0, @1, …]`) handed to `_ANERequest`'s
-     * inputIndices:/outputIndices: slots. They depend only on the
-     * input/output counts — which are fixed for the life of the request
-     * — so they are built once on the first submit and reused, sparing
-     * the hot path N NSNumber boxings + 2 array allocations per eval. */
-    id idx_in_arr;
-    id idx_out_arr;
-
-    /* Async machinery.
-     *
-     * Race-free read pattern: writers complete `last_status` and
-     * `last_err_msg` BEFORE atomic_store(has_result, 1). Both the
-     * store and the matching reader loads default to seq_cst (no
-     * memory_order argument passed), which is stronger than the
-     * acquire/release pair needed here; readers that see
-     * `has_result == 1` are guaranteed to see the prior field writes.
-     *
-     * `last_err_msg` is an inline fixed-size buffer (not a heap
-     * pointer) specifically to avoid a use-after-free if a reader
-     * with a stale pointer races with a new submission. A reader can
-     * still observe a torn byte sequence mid-write, but worst case
-     * is a slightly garbled message — not undefined behaviour. */
+    /* Every eval and every callback of this request runs on this serial queue,
+     * so no two of them ever overlap. */
     dispatch_queue_t queue;
-    dispatch_semaphore_t done_sem;
-    atomic_int in_flight;
-    atomic_int has_result;
+
+    /* `lock` guards the four fields below it. `finished` is signalled when
+     * `state` leaves RUNNING. */
+    pthread_mutex_t lock;
+    pthread_cond_t finished;
+    RequestState state;
     AneStatus last_status;
     char last_err_msg[256];
 
     AneCompletionFn completion_fn;
     void* completion_user;
 
-    int32_t procedure_index;
     AneBuffer* weights_buf;
     AnePerfStats* perf_stats;
     AneSharedEvents* shared_events;
     uint64_t transaction_handle;
 };
+
+static void free_slots(Slot* slots, int32_t count) {
+    for (int32_t i = 0; slots && i < count; i++) {
+        ane_buffer_release(slots[i].owned);
+    }
+    free(slots);
+}
+
+static void clear_procedure(AneRequest* r) {
+    if (r->proc) {
+        free_slots(r->inputs, r->proc->inputs.count);
+        free_slots(r->outputs, r->proc->outputs.count);
+    }
+}
+
+/* Point the request at a procedure, with every slot empty. */
+static AneStatus select_procedure(AneRequest* r, int32_t index) {
+    const Procedure* proc = proc_at(r->model, index);
+    if (!proc) {
+        set_last_error("procedure %d out of range: the model has %d", index, r->model->num_procs);
+        return ANE_ERR_INVALID_ARG;
+    }
+    Slot* inputs = (Slot*)calloc((size_t)proc->inputs.count + 1, sizeof(Slot));
+    Slot* outputs = (Slot*)calloc((size_t)proc->outputs.count + 1, sizeof(Slot));
+    if (!inputs || !outputs) {
+        free(inputs);
+        free(outputs);
+        set_last_error("oom");
+        return ANE_ERR_OOM;
+    }
+    clear_procedure(r);
+    r->proc = proc;
+    r->procedure_index = index;
+    r->inputs = inputs;
+    r->outputs = outputs;
+    r->state = REQUEST_IDLE;
+    r->last_status = ANE_OK;
+    return ANE_OK;
+}
 
 AneStatus ane_request_create(AneModel* m, AneRequest** out) {
     clear_last_error();
@@ -1096,71 +1311,136 @@ AneStatus ane_request_create(AneModel* m, AneRequest** out) {
         return ANE_ERR_OOM;
     }
     r->model = m;
-    r->input_bound =
-        (AneBuffer**)calloc((size_t)(m->num_inputs > 0 ? m->num_inputs : 1), sizeof(AneBuffer*));
-    r->output_bound =
-        (AneBuffer**)calloc((size_t)(m->num_outputs > 0 ? m->num_outputs : 1), sizeof(AneBuffer*));
-    r->input_owned =
-        (AneBuffer**)calloc((size_t)(m->num_inputs > 0 ? m->num_inputs : 1), sizeof(AneBuffer*));
-    r->output_owned =
-        (AneBuffer**)calloc((size_t)(m->num_outputs > 0 ? m->num_outputs : 1), sizeof(AneBuffer*));
-    r->state_bound =
-        (AneBuffer**)calloc((size_t)(m->num_states > 0 ? m->num_states : 1), sizeof(AneBuffer*));
-    if (!r->input_bound || !r->output_bound || !r->input_owned || !r->output_owned ||
-        !r->state_bound) {
-        ane_request_release(r);
-        set_last_error("oom");
-        return ANE_ERR_OOM;
+    AneStatus s = select_procedure(r, 0);
+    if (s != ANE_OK) {
+        free(r);
+        return s;
     }
+    pthread_mutex_init(&r->lock, NULL);
+    pthread_cond_init(&r->finished, NULL);
     r->queue = dispatch_queue_create("ane.bridge.request", DISPATCH_QUEUE_SERIAL);
-    r->done_sem = dispatch_semaphore_create(0);
-    atomic_init(&r->in_flight, 0);
-    atomic_init(&r->has_result, 1); /* a fresh request has "no submission, but is not pending" */
     *out = r;
     return ANE_OK;
+}
+
+/* Wait for everything queued so far, including the callbacks, to return. */
+static void drain_queue(AneRequest* r) {
+    dispatch_sync(r->queue, ^{
+                  });
 }
 
 void ane_request_release(AneRequest* r) {
     if (!r) {
         return;
     }
-    /* Drain any in-flight evaluation so we don't free state under it. */
-    if (r->queue) {
-        dispatch_sync(r->queue, ^{
-                      });
-        dispatch_release(r->queue);
-    }
-    if (r->done_sem) {
-        dispatch_release(r->done_sem);
-    }
-    if (r->input_owned) {
-        for (int32_t i = 0; i < r->model->num_inputs; i++) {
-            if (r->input_owned[i]) {
-                ane_buffer_release(r->input_owned[i]);
-            }
-        }
-        free((void*)r->input_owned);
-    }
-    if (r->output_owned) {
-        for (int32_t i = 0; i < r->model->num_outputs; i++) {
-            if (r->output_owned[i]) {
-                ane_buffer_release(r->output_owned[i]);
-            }
-        }
-        free((void*)r->output_owned);
-    }
-    free((void*)r->input_bound);
-    free((void*)r->output_bound);
-    /* state_bound holds external (unowned) refs, like input_bound. */
-    free((void*)r->state_bound);
-    if (r->idx_in_arr) {
-        [r->idx_in_arr release];
-    }
-    if (r->idx_out_arr) {
-        [r->idx_out_arr release];
-    }
-    /* last_err_msg is inline, nothing to free. */
+    drain_queue(r);
+    dispatch_release(r->queue);
+    pthread_cond_destroy(&r->finished);
+    pthread_mutex_destroy(&r->lock);
+    clear_procedure(r);
     free(r);
+}
+
+/* ---- State machine ------------------------------------------ */
+
+static bool is_running(AneRequest* r) {
+    pthread_mutex_lock(&r->lock);
+    bool running = r->state == REQUEST_RUNNING;
+    pthread_mutex_unlock(&r->lock);
+    return running;
+}
+
+/* Claim the request for one eval. */
+static AneStatus begin_eval(AneRequest* r) {
+    pthread_mutex_lock(&r->lock);
+    bool claimed = r->state != REQUEST_RUNNING;
+    r->state = REQUEST_RUNNING;
+    pthread_mutex_unlock(&r->lock);
+    if (!claimed) {
+        set_last_error("request already in flight");
+        return ANE_ERR_BUSY;
+    }
+    return ANE_OK;
+}
+
+/* Publish the result and wake the waiters. */
+static void finish_eval(AneRequest* r, AneStatus status, const char* message) {
+    pthread_mutex_lock(&r->lock);
+    assert(r->state == REQUEST_RUNNING);
+    r->last_status = status;
+    strlcpy(r->last_err_msg, message, sizeof(r->last_err_msg));
+    r->state = REQUEST_DONE;
+    pthread_cond_broadcast(&r->finished);
+    pthread_mutex_unlock(&r->lock);
+}
+
+/* The last eval's status, copying its message to this thread's last error.
+ * Requires `lock` and a request that is not running. */
+static AneStatus last_result(const AneRequest* r) {
+    assert(r->state != REQUEST_RUNNING);
+    if (r->last_status != ANE_OK) {
+        set_last_error("%s", r->last_err_msg);
+    }
+    return r->last_status;
+}
+
+/* Sleep until the eval finishes or the timeout expires. Requires `lock`.
+ * Returns whether it finished. */
+static bool wait_finished(AneRequest* r, int32_t timeout_ms) {
+    if (timeout_ms < 0) {
+        while (r->state == REQUEST_RUNNING) {
+            pthread_cond_wait(&r->finished, &r->lock);
+        }
+        return true;
+    }
+    uint64_t deadline =
+        clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + ((uint64_t)timeout_ms * NSEC_PER_MSEC);
+    while (r->state == REQUEST_RUNNING) {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (now >= deadline) {
+            return false;
+        }
+        uint64_t left = deadline - now;
+        struct timespec ts = {
+            .tv_sec = (time_t)(left / NSEC_PER_SEC),
+            .tv_nsec = (long)(left % NSEC_PER_SEC),
+        };
+        pthread_cond_timedwait_relative_np(&r->finished, &r->lock, &ts);
+    }
+    return true;
+}
+
+/* ---- Bindings ----------------------------------------------- */
+
+/* Surfaces are read and written by DMA until the eval finishes, so nothing
+ * may touch a binding — or free the buffer behind one — while it runs. */
+static AneStatus check_not_running(AneRequest* r, const char* what) {
+    if (is_running(r)) {
+        set_last_error("cannot %s while a submission is in flight", what);
+        return ANE_ERR_BUSY;
+    }
+    return ANE_OK;
+}
+
+static AneStatus bind_slot(AneRequest* r, const PortList* list, Slot* slots, int32_t i,
+                           AneBuffer* b) {
+    AneStatus s = check_not_running(r, "bind a buffer");
+    if (s != ANE_OK) {
+        return s;
+    }
+    const Port* port = port_at(list, i);
+    if (!port) {
+        set_last_error("tensor index %d out of range", i);
+        return ANE_ERR_INVALID_ARG;
+    }
+    size_t need = port->spec.layout.surface_nbytes;
+    if (b->nbytes < need) {
+        set_last_error("tensor %d: buffer too small (%zu < %zu, including row padding)", i,
+                       b->nbytes, need);
+        return ANE_ERR_INVALID_ARG;
+    }
+    slots[i].bound = b;
+    return ANE_OK;
 }
 
 AneStatus ane_request_bind_input(AneRequest* r, int32_t i, AneBuffer* b) {
@@ -1169,25 +1449,7 @@ AneStatus ane_request_bind_input(AneRequest* r, int32_t i, AneBuffer* b) {
         set_last_error("invalid arg");
         return ANE_ERR_INVALID_ARG;
     }
-    /* An in-flight eval reads the currently bound surfaces via DMA;
-     * swapping a binding under it races the payload pages and lets the
-     * caller free the old Buffer while the engine still reads it. Same
-     * guard as set_input_bytes. */
-    if (atomic_load(&r->in_flight) != 0) {
-        set_last_error("cannot bind_input while a submission is in flight");
-        return ANE_ERR_BUSY;
-    }
-    if (i < 0 || i >= r->model->num_inputs) {
-        set_last_error("input idx out of range");
-        return ANE_ERR_INVALID_ARG;
-    }
-    if (b->nbytes < r->model->input_specs[i].nbytes) {
-        set_last_error("input %d: buffer too small (%zu < %zu)", i, b->nbytes,
-                       r->model->input_specs[i].nbytes);
-        return ANE_ERR_INVALID_ARG;
-    }
-    r->input_bound[i] = b;
-    return ANE_OK;
+    return bind_slot(r, &r->proc->inputs, r->inputs, i, b);
 }
 
 AneStatus ane_request_bind_output(AneRequest* r, int32_t i, AneBuffer* b) {
@@ -1196,32 +1458,13 @@ AneStatus ane_request_bind_output(AneRequest* r, int32_t i, AneBuffer* b) {
         set_last_error("invalid arg");
         return ANE_ERR_INVALID_ARG;
     }
-    /* Same in-flight guard as bind_input: the engine writes the bound
-     * output surfaces via DMA until the eval completes. */
-    if (atomic_load(&r->in_flight) != 0) {
-        set_last_error("cannot bind_output while a submission is in flight");
-        return ANE_ERR_BUSY;
-    }
-    if (i < 0 || i >= r->model->num_outputs) {
-        set_last_error("output idx out of range");
-        return ANE_ERR_INVALID_ARG;
-    }
-    if (b->nbytes < r->model->output_specs[i].nbytes) {
-        set_last_error("output %d: buffer too small (%zu < %zu)", i, b->nbytes,
-                       r->model->output_specs[i].nbytes);
-        return ANE_ERR_INVALID_ARG;
-    }
-    r->output_bound[i] = b;
-    return ANE_OK;
+    return bind_slot(r, &r->proc->outputs, r->outputs, i, b);
 }
 
 AneStatus ane_request_bind_state(AneRequest* r, int32_t i, AneBuffer* b) {
     clear_last_error();
-    /* The whole surface (struct fields, accessors, request slot) is in
-     * place, but the two private-framework unknowns that actually place a
-     * state IOSurface on `_ANERequest` are not yet reverse-engineered.
-     * Fail loudly rather than silently no-op: a no-op would make the
-     * resident cache silently wrong (stale state) instead of unsupported. */
+    /* How `_ANERequest` takes a state surface is not reverse-engineered. Fail
+     * loudly: a silent no-op would leave the resident cache stale. */
     (void)r;
     (void)i;
     (void)b;
@@ -1229,278 +1472,214 @@ AneStatus ane_request_bind_state(AneRequest* r, int32_t i, AneBuffer* b) {
     return ANE_ERR_UNSUPPORTED;
 }
 
-static AneBuffer* ensure_owned_input(AneRequest* r, int32_t i) {
-    if (r->input_owned[i]) {
-        return r->input_owned[i];
+/* Bind the slot to a buffer the request owns, creating it on first use. */
+static AneStatus bind_owned(const Port* port, Slot* slot) {
+    if (!slot->owned) {
+        AneStatus s = create_port_buffer(port, &slot->owned);
+        if (s != ANE_OK) {
+            return s;
+        }
     }
-    AneBuffer* b = NULL;
-    if (ane_buffer_create(r->model->input_specs[i].nbytes, &b) != ANE_OK) {
-        return NULL;
-    }
-    r->input_owned[i] = b;
-    return b;
+    slot->bound = slot->owned;
+    return ANE_OK;
 }
 
-static AneBuffer* ensure_owned_output(AneRequest* r, int32_t i) {
-    if (r->output_owned[i]) {
-        return r->output_owned[i];
-    }
-    AneBuffer* b = NULL;
-    if (ane_buffer_create(r->model->output_specs[i].nbytes, &b) != ANE_OK) {
+/* The port at `i`, if `data` can hold exactly its dense bytes; else NULL. */
+static const Port* check_dense(const PortList* list, int32_t i, const void* data, size_t nbytes) {
+    const Port* port = port_at(list, i);
+    if (!port || !data) {
+        set_last_error("tensor index %d out of range, or null data", i);
         return NULL;
     }
-    r->output_owned[i] = b;
-    return b;
+    if (nbytes != port->nbytes) {
+        set_last_error("tensor %d: byte count mismatch (%zu != %zu)", i, nbytes, port->nbytes);
+        return NULL;
+    }
+    return port;
 }
 
 AneStatus ane_request_set_input_bytes(AneRequest* r, int32_t i, const void* data, size_t nbytes) {
     clear_last_error();
-    if (!r || !data) {
-        set_last_error("invalid arg");
+    const Port* port = r ? check_dense(&r->proc->inputs, i, data, nbytes) : NULL;
+    if (!port) {
         return ANE_ERR_INVALID_ARG;
     }
-    if (i < 0 || i >= r->model->num_inputs) {
-        set_last_error("input idx out of range");
-        return ANE_ERR_INVALID_ARG;
+    AneStatus s = check_not_running(r, "set_input_bytes");
+    if (s == ANE_OK) {
+        s = bind_owned(port, &r->inputs[i]);
     }
-    if (nbytes != r->model->input_specs[i].nbytes) {
-        set_last_error("input %d: byte count mismatch (%zu != %zu)", i, nbytes,
-                       r->model->input_specs[i].nbytes);
-        return ANE_ERR_INVALID_ARG;
+    void* surface = NULL;
+    if (s == ANE_OK) {
+        s = ane_buffer_lock(r->inputs[i].bound, ANE_LOCK_WRITE, &surface);
     }
-    /* If a submission is in flight, the worker thread is reading from
-     * this very buffer's IOSurface via DMA. Writing into it now would
-     * race on the payload bytes — `IOSurfaceLock` synchronizes CPU
-     * accesses but does not necessarily synchronize with ANE/DMA.
-     * Reject with Busy; the caller must wait for the previous eval
-     * to complete first. */
-    if (atomic_load(&r->in_flight) != 0) {
-        set_last_error("cannot set_input_bytes while a submission is in flight");
-        return ANE_ERR_BUSY;
+    if (s != ANE_OK) {
+        return s;
     }
-    AneBuffer* b = ensure_owned_input(r, i);
-    if (!b) {
-        return ANE_ERR_OOM;
-    }
-    void* p = NULL;
-    AneStatus st = ane_buffer_lock(b, ANE_LOCK_WRITE, &p);
-    if (st != ANE_OK) {
-        return st;
-    }
-    memcpy(p, data, nbytes);
-    ane_buffer_unlock(b);
-    /* Use the owned buffer as the effective binding. */
-    r->input_bound[i] = b;
-    return ANE_OK;
+    scatter(port, (uint8_t*)surface, (const uint8_t*)data);
+    return ane_buffer_unlock(r->inputs[i].bound);
 }
 
 AneStatus ane_request_get_output_bytes(AneRequest* r, int32_t i, void* data, size_t nbytes) {
     clear_last_error();
-    if (!r || !data) {
-        set_last_error("invalid arg");
+    const Port* port = r ? check_dense(&r->proc->outputs, i, data, nbytes) : NULL;
+    if (!port) {
         return ANE_ERR_INVALID_ARG;
     }
-    if (i < 0 || i >= r->model->num_outputs) {
-        set_last_error("output idx out of range");
-        return ANE_ERR_INVALID_ARG;
+    pthread_mutex_lock(&r->lock);
+    AneStatus s = r->state == REQUEST_DONE ? last_result(r) : ANE_ERR_NOT_DONE;
+    pthread_mutex_unlock(&r->lock);
+    if (s == ANE_ERR_NOT_DONE) {
+        set_last_error("output %d: no eval has finished", i);
     }
-    if (nbytes != r->model->output_specs[i].nbytes) {
-        set_last_error("output %d: byte count mismatch (%zu != %zu)", i, nbytes,
-                       r->model->output_specs[i].nbytes);
-        return ANE_ERR_INVALID_ARG;
+    void* surface = NULL;
+    if (s == ANE_OK) {
+        s = ane_buffer_lock(r->outputs[i].bound, ANE_LOCK_READ, &surface);
     }
-    if (!atomic_load(&r->has_result)) {
-        set_last_error("output %d: no result available yet", i);
-        return ANE_ERR_NOT_DONE;
+    if (s != ANE_OK) {
+        return s;
     }
-    AneBuffer* b = r->output_bound[i];
-    if (!b) {
-        set_last_error("output %d: no buffer bound", i);
-        return ANE_ERR_INVALID_ARG;
-    }
-    void* p = NULL;
-    AneStatus st = ane_buffer_lock(b, ANE_LOCK_READ, &p);
-    if (st != ANE_OK) {
-        return st;
-    }
-    memcpy(data, p, nbytes);
-    ane_buffer_unlock(b);
-    return ANE_OK;
+    gather(port, (uint8_t*)data, (const uint8_t*)surface);
+    return ane_buffer_unlock(r->outputs[i].bound);
 }
 
-/* Build a fresh _ANERequest from current bindings; falls back to owned
- * IOSurfaces for any unset output slot so the eval has somewhere to
- * write. (Inputs MUST be supplied by the caller.) */
-static id build_ane_request(AneRequest* r, AneStatus* status_out) {
-    NSMutableArray* wIn = [NSMutableArray arrayWithCapacity:(NSUInteger)r->model->num_inputs];
-    NSMutableArray* wOut = [NSMutableArray arrayWithCapacity:(NSUInteger)r->model->num_outputs];
+/* ---- Eval --------------------------------------------------- */
 
-    for (int32_t i = 0; i < r->model->num_inputs; i++) {
-        AneBuffer* b = r->input_bound[i];
-        if (!b) {
+/* Build the framework's request from the current bindings. Inputs must be
+ * bound; an unbound output gets a buffer the request owns. */
+static AneStatus build_ane_request(AneRequest* r, id* out) {
+    const Procedure* proc = r->proc;
+    NSMutableArray* inputs = [NSMutableArray arrayWithCapacity:(NSUInteger)proc->inputs.count];
+    NSMutableArray* outputs = [NSMutableArray arrayWithCapacity:(NSUInteger)proc->outputs.count];
+    for (int32_t i = 0; i < proc->inputs.count; i++) {
+        if (!r->inputs[i].bound) {
             set_last_error("input %d not bound", i);
-            *status_out = ANE_ERR_INVALID_ARG;
-            return nil;
+            return ANE_ERR_INVALID_ARG;
         }
-        [wIn addObject:b->wrapper];
+        [inputs addObject:r->inputs[i].bound->wrapper];
     }
-    for (int32_t i = 0; i < r->model->num_outputs; i++) {
-        AneBuffer* b = r->output_bound[i];
-        if (!b) {
-            b = ensure_owned_output(r, i);
-            if (!b) {
-                *status_out = ANE_ERR_OOM;
-                return nil;
+    for (int32_t i = 0; i < proc->outputs.count; i++) {
+        if (!r->outputs[i].bound) {
+            AneStatus s = bind_owned(&proc->outputs.ports[i], &r->outputs[i]);
+            if (s != ANE_OK) {
+                return s;
             }
-            r->output_bound[i] = b;
         }
-        [wOut addObject:b->wrapper];
+        [outputs addObject:r->outputs[i].bound->wrapper];
     }
 
-    /* Index arrays are `@[@0 … @(n-1)]` — every input is bound and every
-     * output now has a buffer, so the indices are always the full dense
-     * range. Build the immutable arrays once and reuse across evals. */
-    if (!r->idx_in_arr) {
-        NSMutableArray* a = [NSMutableArray arrayWithCapacity:(NSUInteger)r->model->num_inputs];
-        for (int32_t i = 0; i < r->model->num_inputs; i++) {
-            [a addObject:
-                    @(i)]; // NOLINT(readability-redundant-parentheses): @() boxing requires parens
-        }
-        r->idx_in_arr = [a copy];
-    }
-    if (!r->idx_out_arr) {
-        NSMutableArray* a = [NSMutableArray arrayWithCapacity:(NSUInteger)r->model->num_outputs];
-        for (int32_t i = 0; i < r->model->num_outputs; i++) {
-            [a addObject:
-                    @(i)]; // NOLINT(readability-redundant-parentheses): @() boxing requires parens
-        }
-        r->idx_out_arr = [a copy];
-    }
-    id iIn = r->idx_in_arr;
-    id iOut = r->idx_out_arr;
+    id weights = r->weights_buf ? r->weights_buf->wrapper : nil;
+    /* `perfStats:` wants an array with one stats object per pipeline stage. */
+    id perf_stats = r->perf_stats ? (id) @[*(id*)r->perf_stats] : nil;
+    id events = r->shared_events ? *(id*)r->shared_events : nil;
+    NSNumber* index = [NSNumber numberWithInt:r->procedure_index];
 
-    id weights_obj = (r->weights_buf && r->weights_buf->wrapper) ? r->weights_buf->wrapper : nil;
-    /* The framework's `_ANERequest validate` calls `-count` on the
-     * `perfStats:` argument — it expects an NSArray of stats objects
-     * (one per pipeline stage), not a bare `_ANEPerformanceStats`.
-     * Wrap our single sink in a one-element array. */
-    id perf_obj = r->perf_stats ? (id) @[*(id*)r->perf_stats] : nil;
-    id events_obj = r->shared_events ? *(id*)r->shared_events : nil;
-    // NOLINTNEXTLINE(readability-redundant-parentheses): @() boxing requires parens
-    NSNumber* proc_num = @(r->procedure_index);
-
-    SEL full_sel = sel_getUid("requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:"
-                              "perfStats:procedureIndex:sharedEvents:transactionHandle:");
-    id req = nil;
-    if ([g_AneRequestCls respondsToSelector:full_sel]) {
-        req = ((id(*)(Class, SEL, id, id, id, id, id, id, id, id, unsigned long))objc_msgSend)(
-            g_AneRequestCls, full_sel, wIn, iIn, wOut, iOut, weights_obj, perf_obj, proc_num,
-            events_obj, (unsigned long)r->transaction_handle);
+    SEL full = sel_getUid("requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:"
+                          "perfStats:procedureIndex:sharedEvents:transactionHandle:");
+    if ([g_AneRequestCls respondsToSelector:full]) {
+        *out = ((id(*)(Class, SEL, id, id, id, id, id, id, id, id, unsigned long))objc_msgSend)(
+            g_AneRequestCls, full, inputs, proc->inputs.symbols, outputs, proc->outputs.symbols,
+            weights, perf_stats, index, events, (unsigned long)r->transaction_handle);
     } else {
-        req = ((id(*)(Class, SEL, id, id, id, id, id, id, id))objc_msgSend)(
+        *out = ((id(*)(Class, SEL, id, id, id, id, id, id, id))objc_msgSend)(
             g_AneRequestCls,
             sel_getUid("requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:"
                        "perfStats:procedureIndex:"),
-            wIn, iIn, wOut, iOut, weights_obj, perf_obj, proc_num);
+            inputs, proc->inputs.symbols, outputs, proc->outputs.symbols, weights, perf_stats,
+            index);
     }
-    if (!req) {
+    if (!*out) {
         set_last_error("_ANERequest creation returned nil");
-        *status_out = ANE_ERR_INTERNAL;
+        return ANE_ERR_INTERNAL;
     }
-    return req;
+    return ANE_OK;
 }
 
-static void store_err(AneRequest* r, const char* msg) {
-    if (!msg) {
-        r->last_err_msg[0] = '\0';
-        return;
+/* Claim the request and build its `_ANERequest`, returned with a +1 retain. On
+ * failure the request is left not running. */
+static AneStatus prepare_eval(AneRequest* r, id* out) {
+    /* The framework's worker thread aborts on a direct request with shared
+     * events attached, whatever their type. Only chains honor them. */
+    if (r->shared_events) {
+        set_last_error("shared events on a direct request crash the framework worker; "
+                       "use a chain (see ane_chain_prepare)");
+        return ANE_ERR_UNSUPPORTED;
     }
-    /* `strncpy` zero-fills any remaining bytes if `msg` is shorter than
-     * the buffer; the explicit terminator below covers the case where
-     * `msg` is longer than the buffer minus one. */
-    strncpy(r->last_err_msg, msg, sizeof(r->last_err_msg) - 1);
-    r->last_err_msg[sizeof(r->last_err_msg) - 1] = '\0';
+    AneStatus s = begin_eval(r);
+    if (s != ANE_OK) {
+        return s;
+    }
+    @autoreleasepool {
+        s = build_ane_request(r, out);
+        [*out retain];
+    }
+    if (s != ANE_OK) {
+        finish_eval(r, s, ane_last_error());
+    }
+    return s;
 }
 
-AneStatus ane_request_submit(AneRequest* r, AneQoS qos) {
+/* Run a prepared eval and fire the callbacks. Must run on `r->queue`. */
+static AneStatus run_eval(AneRequest* r, id ane_request, AneQoS qos, AneCompletionFn notify,
+                          void* notify_user) {
+    dispatch_assert_queue(r->queue);
+    AneStatus status = ANE_ERR_EVAL;
+    @autoreleasepool {
+        NSError* e = nil;
+        BOOL ok = ((BOOL(*)(id, SEL, id, id, id, unsigned int, NSError**))objc_msgSend)(
+            r->model->client, sel_getUid("doEvaluateDirectWithModel:options:request:qos:error:"),
+            r->model->in_memory_model, @{}, ane_request, (qos ? qos : ANE_QOS_DEFAULT), &e);
+        [ane_request release];
+        status = ok ? ANE_OK : ANE_ERR_EVAL;
+        const char* message = e ? [[e localizedDescription] UTF8String] : "<no NSError>";
+        finish_eval(r, status, ok ? "" : message);
+    }
+    if (r->completion_fn) {
+        r->completion_fn(r, status, r->completion_user);
+    }
+    if (notify) {
+        notify(r, status, notify_user);
+    }
+    return status;
+}
+
+AneStatus ane_request_submit_notify(AneRequest* r, AneQoS qos, AneCompletionFn fn, void* user) {
     clear_last_error();
     if (!r) {
         set_last_error("null request");
         return ANE_ERR_INVALID_ARG;
     }
-    /* Shared events attached to a direct-MIL eval abort the framework
-     * worker thread on every (eventType, agentMask) combination. The
-     * slot lives on `_ANERequest` but is only honored by the chained
-     * dispatch path. Refuse here so a caller never hits the abort. */
-    if (r->shared_events) {
-        set_last_error("shared events on a direct request crash the framework worker; "
-                       "the chained-dispatch alternative path is under investigation "
-                       "(see ane_chain_prepare for current status)");
-        return ANE_ERR_UNSUPPORTED;
+    id ane_request = nil;
+    AneStatus s = prepare_eval(r, &ane_request);
+    if (s == ANE_OK) {
+        dispatch_async(r->queue, ^{
+            run_eval(r, ane_request, qos, fn, user);
+        });
     }
-    int expected = 0;
-    if (!atomic_compare_exchange_strong(&r->in_flight, &expected, 1)) {
-        set_last_error("request already in flight");
-        return ANE_ERR_BUSY;
-    }
-    /* Drain any signal left from a previous submission that was never
-     * wait()ed. The worker signals `done_sem` once per completion, but
-     * only wait() consumes it; submitting again (legal once the prior
-     * eval finished) would otherwise leave a stale count that the next
-     * timed wait() consumes immediately — returning before THIS eval
-     * completes. Resetting to zero here keeps signal/consume balanced
-     * 1:1 per submission. */
-    while (dispatch_semaphore_wait(r->done_sem, DISPATCH_TIME_NOW) == 0) {
-    }
-    atomic_store(&r->has_result, 0);
+    return s;
+}
 
-    AneStatus build_status = ANE_OK;
-    id req_obj = nil;
-    @autoreleasepool {
-        req_obj = build_ane_request(r, &build_status);
-        if (req_obj) {
-            [req_obj retain];
-        }
-    }
-    if (!req_obj) {
-        /* Write last_status BEFORE publishing has_result=1 so that
-         * any future reader gated on `has_result` (via acquire load)
-         * is guaranteed to observe the updated status. Same
-         * happens-before discipline as the worker block below. */
-        r->last_status = build_status;
-        atomic_store(&r->has_result, 1);
-        atomic_store(&r->in_flight, 0);
-        return build_status;
-    }
+AneStatus ane_request_submit(AneRequest* r, AneQoS qos) {
+    return ane_request_submit_notify(r, qos, NULL, NULL);
+}
 
-    unsigned int qos_v = (qos ? qos : ANE_QOS_DEFAULT);
-    AneModel* model = r->model;
-    AneCompletionFn cb = r->completion_fn;
-    void* cb_user = r->completion_user;
-
-    dispatch_async(r->queue, ^{
-        @autoreleasepool {
-            NSError* e = nil;
-            BOOL ok = ((BOOL(*)(id, SEL, id, id, id, unsigned int, NSError**))objc_msgSend)(
-                model->client, sel_getUid("doEvaluateDirectWithModel:options:request:qos:error:"),
-                model->in_memory_model, @{}, req_obj, qos_v, &e);
-            AneStatus s = ok ? ANE_OK : ANE_ERR_EVAL;
-            if (!ok) {
-                store_err(r, e ? [[e localizedDescription] UTF8String] : "<no NSError>");
-            } else {
-                store_err(r, NULL);
-            }
-            r->last_status = s;
-            [req_obj release];
-            atomic_store(&r->has_result, 1);
-            atomic_store(&r->in_flight, 0);
-            dispatch_semaphore_signal(r->done_sem);
-            if (cb) {
-                cb(r, s, cb_user);
-            }
-        }
+/* The framework's eval is synchronous, so running it here saves the two thread
+ * switches of submit + wait: ~25 us per call, and a 1-3 ms tail under load.
+ * dispatch_sync takes the queue without leaving the calling thread. */
+AneStatus ane_request_run(AneRequest* r, AneQoS qos) {
+    clear_last_error();
+    if (!r) {
+        set_last_error("null request");
+        return ANE_ERR_INVALID_ARG;
+    }
+    id ane_request = nil;
+    AneStatus s = prepare_eval(r, &ane_request);
+    if (s != ANE_OK) {
+        return s;
+    }
+    dispatch_sync(r->queue, ^{
+        run_eval(r, ane_request, qos, NULL, NULL);
     });
-    return ANE_OK;
+    return ane_request_wait(r, -1);
 }
 
 AneStatus ane_request_wait(AneRequest* r, int32_t timeout_ms) {
@@ -1509,135 +1688,48 @@ AneStatus ane_request_wait(AneRequest* r, int32_t timeout_ms) {
         set_last_error("null request");
         return ANE_ERR_INVALID_ARG;
     }
-    /* If nothing in flight and we already have a result, the semaphore
-     * was already signaled by the worker block.  Consume the signal so
-     * the count stays balanced — skipping this was a bug that caused
-     * stale semaphore counts to make later waits return prematurely. */
-    if (atomic_load(&r->in_flight) == 0 && atomic_load(&r->has_result) == 1) {
-        dispatch_semaphore_wait(r->done_sem, DISPATCH_TIME_NOW);
-        if (r->last_status != ANE_OK && r->last_err_msg[0] != '\0') {
-            set_last_error("%s", r->last_err_msg);
-        }
-        return r->last_status;
+    pthread_mutex_lock(&r->lock);
+    bool finished = wait_finished(r, timeout_ms);
+    AneStatus s = finished ? last_result(r) : ANE_ERR_TIMEOUT;
+    pthread_mutex_unlock(&r->lock);
+    if (!finished && timeout_ms == 0) {
+        return ANE_ERR_NOT_DONE;
     }
-    dispatch_time_t t = 0;
-    if (timeout_ms < 0) {
-        t = DISPATCH_TIME_FOREVER;
-    } else if (timeout_ms == 0) {
-        t = DISPATCH_TIME_NOW;
-    } else {
-        t = dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * (int64_t)NSEC_PER_MSEC);
-    }
-    long rc = dispatch_semaphore_wait(r->done_sem, t);
-    if (rc != 0) {
-        if (timeout_ms == 0) {
-            return ANE_ERR_NOT_DONE;
-        }
+    if (!finished) {
         set_last_error("wait timed out after %d ms", timeout_ms);
-        return ANE_ERR_TIMEOUT;
     }
-    if (r->last_status != ANE_OK && r->last_err_msg[0] != '\0') {
-        set_last_error("%s", r->last_err_msg);
-    }
-    return r->last_status;
+    return s;
 }
 
-/* Atomic reads are logically const, but C's atomic_load wants a non-const
- * (volatile _Atomic) pointer, so the const accessors below must launder the
- * qualifier. Routing through uintptr_t drops it without tripping -Wcast-qual;
- * this never mutates the request. */
+/* Locking is logically const, but a pthread mutex is not. Routing the cast
+ * through uintptr_t drops the qualifier without tripping -Wcast-qual. */
 static AneRequest* ane_request_deconst(const AneRequest* r) {
-    // NOLINTNEXTLINE(performance-no-int-to-ptr): intentional const-laundering for atomic_load on a const accessor
+    // NOLINTNEXTLINE(performance-no-int-to-ptr): intentional const-laundering to lock on a const accessor
     return (AneRequest*)(uintptr_t)r;
 }
 
 bool ane_request_is_done(const AneRequest* r) {
-    if (!r) {
-        return false;
-    }
-    return atomic_load((atomic_int*)&ane_request_deconst(r)->has_result) == 1 &&
-           atomic_load((atomic_int*)&ane_request_deconst(r)->in_flight) == 0;
+    return r && !is_running(ane_request_deconst(r));
 }
 
-AneStatus ane_request_run(AneRequest* r, AneQoS qos) {
+AneStatus ane_request_set_completion(AneRequest* r, AneCompletionFn fn, void* user) {
     clear_last_error();
     if (!r) {
         set_last_error("null request");
         return ANE_ERR_INVALID_ARG;
     }
-    if (r->shared_events) {
-        /* See ane_request_submit — same crash defense. */
-        set_last_error("shared events on a direct request crash the framework worker; "
-                       "the chained-dispatch alternative path is under investigation "
-                       "(see ane_chain_prepare for current status)");
-        return ANE_ERR_UNSUPPORTED;
-    }
-    int expected = 0;
-    if (!atomic_compare_exchange_strong(&r->in_flight, &expected, 1)) {
-        set_last_error("request already in flight");
-        return ANE_ERR_BUSY;
-    }
-    /* Clear any stale signal from a prior un-wait()ed submission so a
-     * later submit()+wait() stays balanced. run() itself never signals
-     * `done_sem` (it is synchronous), so this only ever drains leftovers.
-     * See the matching comment in ane_request_submit. */
-    while (dispatch_semaphore_wait(r->done_sem, DISPATCH_TIME_NOW) == 0) {
-    }
-    atomic_store(&r->has_result, 0);
+    /* wait() can return while the old callback is still running, and the caller
+     * frees the old `user` as soon as we return. Calling this from inside a
+     * callback would deadlock, which the header forbids. */
+    drain_queue(r);
+    r->completion_fn = fn;
+    r->completion_user = user;
+    return ANE_OK;
+}
 
-    /* Synchronous fast path. The async submit/wait flow pays for two
-     * thread switches per call (caller -> serial queue worker -> wait
-     * semaphore -> caller); the worker queue is only useful when the
-     * caller wants fire-and-forget (`ane_request_submit`). For
-     * `run()`, the framework's `doEvaluateDirectWithModel:` is itself
-     * synchronous, so we can stay on the caller's thread and skip
-     * both the dispatch_async and the dispatch_semaphore. This cuts
-     * ~25 us of dispatch overhead per call and, more importantly,
-     * eliminates the 1-3 ms tail caused by GCD scheduling under load.
-     *
-     * We still go through the same `@autoreleasepool` discipline so
-     * NSError objects + the request descriptor get released
-     * promptly, and we still update `in_flight` / `has_result` so a
-     * concurrent `is_done()` sees the correct state. We intentionally
-     * do NOT signal `done_sem` — run() is synchronous and no one is
-     * waiting; signaling would leak a semaphore count that breaks a
-     * subsequent submit()+wait() sequence. */
-    AneStatus status = ANE_OK;
-    @autoreleasepool {
-        AneStatus build_status = ANE_OK;
-        id req_obj = build_ane_request(r, &build_status);
-        if (!req_obj) {
-            r->last_status = build_status;
-            atomic_store(&r->has_result, 1);
-            atomic_store(&r->in_flight, 0);
-            /* Do NOT signal done_sem — run() is synchronous, no one is
-             * waiting on the semaphore. Signaling would leak a count that
-             * causes a subsequent submit()+wait() to consume a stale
-             * signal and return before the eval actually completes. */
-            return build_status;
-        }
-        unsigned int qos_v = (qos ? qos : ANE_QOS_DEFAULT);
-        NSError* e = nil;
-        BOOL ok = ((BOOL(*)(id, SEL, id, id, id, unsigned int, NSError**))objc_msgSend)(
-            r->model->client, sel_getUid("doEvaluateDirectWithModel:options:request:qos:error:"),
-            r->model->in_memory_model, @{}, req_obj, qos_v, &e);
-        status = ok ? ANE_OK : ANE_ERR_EVAL;
-        if (!ok) {
-            store_err(r, e ? [[e localizedDescription] UTF8String] : "<no NSError>");
-            set_last_error("%s", r->last_err_msg);
-        } else {
-            store_err(r, NULL);
-        }
-        r->last_status = status;
-        atomic_store(&r->has_result, 1);
-        atomic_store(&r->in_flight, 0);
-        AneCompletionFn cb = r->completion_fn;
-        void* cb_user = r->completion_user;
-        if (cb) {
-            cb(r, status, cb_user);
-        }
-    }
-    return status;
+const char* ane_request_last_error(const AneRequest* r) {
+    /* A running eval may be about to write the message, so hide it until then. */
+    return ane_request_is_done(r) ? r->last_err_msg : "";
 }
 
 /* ============================================================
@@ -1653,6 +1745,55 @@ AneStatus ane_request_run(AneRequest* r, AneQoS qos) {
  * cast at each of them. */
 static inline bool fuzz_bit(uint32_t mask, uint32_t bit) {
     return (mask & bit) != 0U;
+}
+
+static size_t fuzz_dim(NSDictionary* entry, NSString* key) {
+    id value = entry[key];
+    return [value isKindOfClass:[NSNumber class]] ? (size_t)[(NSNumber*)value longLongValue] : 0;
+}
+
+/* Give `entry` the strides the compiler would report for its dims: rows padded
+ * to 64 bytes, everything else dense. Absurd dims wrap; the parser must cope. */
+static void fuzz_put_layout(NSMutableDictionary* entry) {
+    size_t row = fuzz_dim(entry, @"Width") * ane_dtype_size(parse_dtype_string(entry[@"Type"]));
+    row = (row + 63) & ~(size_t)63;
+    size_t plane = row * fuzz_dim(entry, @"Height");
+    size_t depth = plane * fuzz_dim(entry, @"Channels");
+    size_t batch = depth * fuzz_dim(entry, @"Depth");
+    entry[@"RowStride"] = [NSNumber numberWithUnsignedLongLong:row];
+    entry[@"PlaneStride"] = [NSNumber numberWithUnsignedLongLong:plane];
+    entry[@"DepthStride"] = [NSNumber numberWithUnsignedLongLong:depth];
+    entry[@"BatchStride"] = [NSNumber numberWithUnsignedLongLong:batch];
+    entry[@"Interleave"] = @1;
+}
+
+/* A well-formed fp32 [1, 64, 1, 16] entry, for callers to damage. */
+static NSMutableDictionary* fuzz_canonical_entry(NSString* name) {
+    NSMutableDictionary* entry = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"Name": name,
+        @"Symbol": name,
+        @"Type": @"Float32",
+        @"Batches": @1,
+        @"Channels": @64,
+        @"Depth": @1,
+        @"Height": @1,
+        @"Width": @16,
+    }];
+    fuzz_put_layout(entry);
+    return entry;
+}
+
+static AneStatus fuzz_run_list(NSArray* entries) {
+    PortList list = {0};
+    AneStatus s = parse_port_list(entries, &list);
+    free_port_list(&list);
+    return s;
+}
+
+/* Run the parser on one entry, after recomputing strides for its dims. */
+static AneStatus fuzz_run_leaf(NSMutableDictionary* entry) {
+    fuzz_put_layout(entry);
+    return fuzz_run_list(@[entry]);
 }
 
 AneStatus _ane_internal_fuzz_parse_one(const AneFuzzCase* fc) {
@@ -1705,32 +1846,8 @@ AneStatus _ane_internal_fuzz_parse_one(const AneFuzzCase* fc) {
         PUT_DIM(ANE_FUZZ_FIELD_WIDTH, @"Width", width, ANE_FUZZ_FLAG_WIDTH_AS_STRING)
 #undef PUT_DIM
 
-        NSArray* live = @[entry];
-        OwnedSpec* o = NULL;
-        AneTensorSpec* v = NULL;
-        AneStatus s = build_specs_from_live_list(live, 1, &o, &v);
-        if (s == ANE_OK) {
-            free_owned_specs(o, 1);
-            free(v);
-        }
-        return s;
+        return fuzz_run_leaf(entry);
     }
-}
-
-/* Build one valid LiveInputList/LiveOutputList entry dictionary for
- * `_ane_internal_fuzz_parse_attrs`. The entry uses the same canonical
- * fp32 [1, 64, 1, 16] shape as the identity model. */
-static NSDictionary* fuzz_attrs_make_entry(NSString* name) {
-    return @{
-        @"Name": name,
-        @"Symbol": name,
-        @"Type": @"Float32",
-        @"Batches": @1,
-        @"Channels": @64,
-        @"Depth": @1,
-        @"Height": @1,
-        @"Width": @16,
-    };
 }
 
 AneStatus _ane_internal_fuzz_parse_attrs(const AneFuzzAttrsCase* fc) {
@@ -1745,11 +1862,11 @@ AneStatus _ane_internal_fuzz_parse_attrs(const AneFuzzAttrsCase* fc) {
         int32_t nout = fc->n_outputs < 0 ? 0 : fc->n_outputs;
         for (int32_t i = 0; i < nin; i++) {
             NSString* nm = [NSString stringWithFormat:@"in_%d", i];
-            [lin addObject:fuzz_attrs_make_entry(nm)];
+            [lin addObject:fuzz_canonical_entry(nm)];
         }
         for (int32_t i = 0; i < nout; i++) {
             NSString* nm = [NSString stringWithFormat:@"out_%d", i];
-            [lout addObject:fuzz_attrs_make_entry(nm)];
+            [lout addObject:fuzz_canonical_entry(nm)];
         }
 
         NSMutableDictionary* proc = [[@{
@@ -1784,7 +1901,21 @@ AneStatus _ane_internal_fuzz_parse_attrs(const AneFuzzAttrsCase* fc) {
             nsl = @"not_an_array";
         }
 
+        NSMutableArray* symbols_in = [NSMutableArray array];
+        NSMutableArray* symbols_out = [NSMutableArray array];
+        for (int32_t i = 0; i < nin; i++) {
+            [symbols_in addObject:[NSNumber numberWithInt:i]];
+        }
+        for (int32_t i = 0; i < nout; i++) {
+            [symbols_out addObject:[NSNumber numberWithInt:i]];
+        }
         NSMutableDictionary* attrs = [NSMutableDictionary dictionary];
+        attrs[@"ANEFModelDescription"] = @{
+            @"ANEFModelProcedures": @[@{
+                @"ANEFModelInputSymbolIndexArray": symbols_in,
+                @"ANEFModelOutputSymbolIndexArray": symbols_out,
+            }],
+        };
         if (!fuzz_bit(fc->mutations, ANE_FUZZ_ATTRS_NSL_MISSING)) {
             attrs[@"NetworkStatusList"] = nsl;
         }
@@ -1795,13 +1926,8 @@ AneStatus _ane_internal_fuzz_parse_attrs(const AneFuzzAttrsCase* fc) {
          * dict-walking code, not a class-method indirection. */
         AneModel scratch = (AneModel){0}; // NOLINT(bugprone-invalid-enum-default-initialization):
                                           // compile_qos 0 means "use ANE_QOS_DEFAULT"
-        AneStatus s = derive_specs_from_attrs_dict(attrs, &scratch);
-        if (s == ANE_OK) {
-            free_owned_specs(scratch.input_specs, scratch.num_inputs);
-            free_owned_specs(scratch.output_specs, scratch.num_outputs);
-            free(scratch.input_view);
-            free(scratch.output_view);
-        }
+        AneStatus s = parse_schema(attrs, &scratch);
+        free_procedures(&scratch);
         return s;
     }
 }
@@ -1825,45 +1951,13 @@ static NSString* fuzz_dim_key(int32_t which_dim) {
     }
 }
 
-/* Build a minimal well-formed entry, then return it as a mutable
- * dict so callers can swap one value. */
-static NSMutableDictionary* fuzz_canonical_entry(void) {
-    /* `mutableCopy` returns a +1 owned reference; autorelease it so callers
-     * (which run inside an @autoreleasepool) need not release it. */
-    return [[@{
-        @"Name": @"x",
-        @"Symbol": @"x",
-        @"Type": @"Float32",
-        @"Batches": @1,
-        @"Channels": @64,
-        @"Depth": @1,
-        @"Height": @1,
-        @"Width": @16,
-    } mutableCopy] autorelease];
-}
-
-/* Run the leaf parser on a single entry. Frees any returned specs. */
-static AneStatus fuzz_run_leaf(NSDictionary* entry) {
-    @autoreleasepool {
-        NSArray* live = @[entry];
-        OwnedSpec* o = NULL;
-        AneTensorSpec* v = NULL;
-        AneStatus s = build_specs_from_live_list(live, 1, &o, &v);
-        if (s == ANE_OK) {
-            free_owned_specs(o, 1);
-            free(v);
-        }
-        return s;
-    }
-}
-
 AneStatus _ane_internal_fuzz_dim_as_double(int32_t which_dim, double dbl_value) {
     @autoreleasepool {
         NSString* key = fuzz_dim_key(which_dim);
         if (!key) {
             return ANE_ERR_INVALID_ARG;
         }
-        NSMutableDictionary* entry = fuzz_canonical_entry();
+        NSMutableDictionary* entry = fuzz_canonical_entry(@"x");
         entry[key] =
             @(dbl_value); // NOLINT(readability-redundant-parentheses): @() boxing requires parens
         return fuzz_run_leaf(entry);
@@ -1876,7 +1970,7 @@ AneStatus _ane_internal_fuzz_dim_as_uint64(int32_t which_dim, uint64_t value) {
         if (!key) {
             return ANE_ERR_INVALID_ARG;
         }
-        NSMutableDictionary* entry = fuzz_canonical_entry();
+        NSMutableDictionary* entry = fuzz_canonical_entry(@"x");
         entry[key] = [NSNumber numberWithUnsignedLongLong:value];
         return fuzz_run_leaf(entry);
     }
@@ -1888,7 +1982,7 @@ AneStatus _ane_internal_fuzz_dim_as_decimal(int32_t which_dim, const char* decim
         if (!key || !decimal_str) {
             return ANE_ERR_INVALID_ARG;
         }
-        NSMutableDictionary* entry = fuzz_canonical_entry();
+        NSMutableDictionary* entry = fuzz_canonical_entry(@"x");
         NSString* str = [NSString stringWithUTF8String:decimal_str];
         if (!str) {
             return ANE_ERR_INVALID_ARG;
@@ -1907,7 +2001,7 @@ AneStatus _ane_internal_fuzz_value_is_nsnull(int32_t which_key) {
         if (which_key < 0 || which_key >= 7) {
             return ANE_ERR_INVALID_ARG;
         }
-        NSMutableDictionary* entry = fuzz_canonical_entry();
+        NSMutableDictionary* entry = fuzz_canonical_entry(@"x");
         entry[keys[which_key]] = [NSNull null];
         return fuzz_run_leaf(entry);
     }
@@ -1924,7 +2018,7 @@ AneStatus _ane_internal_fuzz_name_with_embedded_nul(void) {
         if (!name) {
             return ANE_ERR_INTERNAL;
         }
-        NSMutableDictionary* entry = fuzz_canonical_entry();
+        NSMutableDictionary* entry = fuzz_canonical_entry(@"x");
         entry[@"Name"] = name;
         entry[@"Symbol"] = name;
         AneStatus s = fuzz_run_leaf(entry);
@@ -1950,7 +2044,7 @@ AneStatus _ane_internal_fuzz_huge_name(size_t length) {
         if (!name) {
             return ANE_ERR_INTERNAL;
         }
-        NSMutableDictionary* entry = fuzz_canonical_entry();
+        NSMutableDictionary* entry = fuzz_canonical_entry(@"x");
         entry[@"Name"] = name;
         entry[@"Symbol"] = name;
         return fuzz_run_leaf(entry);
@@ -1959,88 +2053,26 @@ AneStatus _ane_internal_fuzz_huge_name(size_t length) {
 
 AneStatus _ane_internal_fuzz_mixed_validity_two_entries(void) {
     @autoreleasepool {
-        NSMutableDictionary* good = fuzz_canonical_entry();
-        NSMutableDictionary* bad = fuzz_canonical_entry();
+        NSMutableDictionary* good = fuzz_canonical_entry(@"x");
+        NSMutableDictionary* bad = fuzz_canonical_entry(@"x");
         bad[@"Type"] = @"NotARealDtype";
-        NSArray* live = @[good, bad];
-        OwnedSpec* o = NULL;
-        AneTensorSpec* v = NULL;
-        AneStatus s = build_specs_from_live_list(live, 2, &o, &v);
-        if (s == ANE_OK) {
-            free_owned_specs(o, 2);
-            free(v);
-        }
-        return s;
+        return fuzz_run_list(@[good, bad]);
     }
 }
 
 AneStatus _ane_internal_fuzz_parse_one_with_double_batches(double dbl_value) {
+    return _ane_internal_fuzz_dim_as_double(0, dbl_value);
+}
+
+AneStatus _ane_internal_fuzz_strides(int64_t row, int64_t plane, int64_t depth, int64_t batch) {
     @autoreleasepool {
-        NSMutableDictionary* entry = [[@{
-            @"Name": @"x",
-            @"Symbol": @"x",
-            @"Type": @"Float32",
-            @"Channels": @64,
-            @"Depth": @1,
-            @"Height": @1,
-            @"Width": @16,
-        } mutableCopy] autorelease];
-        // NOLINTNEXTLINE(readability-redundant-parentheses): @() boxing requires parens (NSNumber wrapping a double)
-        entry[@"Batches"] = @(dbl_value);
-        NSArray* live = @[entry];
-        OwnedSpec* o = NULL;
-        AneTensorSpec* v = NULL;
-        AneStatus s = build_specs_from_live_list(live, 1, &o, &v);
-        if (s == ANE_OK) {
-            free_owned_specs(o, 1);
-            free(v);
-        }
-        return s;
+        NSMutableDictionary* entry = fuzz_canonical_entry(@"x");
+        entry[@"RowStride"] = [NSNumber numberWithLongLong:row];
+        entry[@"PlaneStride"] = [NSNumber numberWithLongLong:plane];
+        entry[@"DepthStride"] = [NSNumber numberWithLongLong:depth];
+        entry[@"BatchStride"] = [NSNumber numberWithLongLong:batch];
+        return fuzz_run_list(@[entry]);
     }
-}
-
-AneStatus ane_request_set_completion(AneRequest* r, AneCompletionFn fn, void* user) {
-    clear_last_error();
-    if (!r) {
-        set_last_error("null request");
-        return ANE_ERR_INVALID_ARG;
-    }
-    /* Drain any pending callback before swapping `(fn, user)`.
-     *
-     * Without this, the dispatch_async block already sets has_result=1,
-     * in_flight=0, and signals the semaphore *before* invoking the
-     * user callback. A waiter (or async Future) returning from
-     * `wait`/`.await` at the semaphore signal could call
-     * `ane_request_set_completion` on this same request while the
-     * worker thread is still inside the previous callback, with its
-     * own captured `cb_user` pointing at the about-to-be-freed box.
-     *
-     * `dispatch_sync` on the request's serial queue serializes us
-     * after any block currently executing on it, so by the time this
-     * returns the previous callback has run to completion and the
-     * caller can safely free the old user pointer. Calling this from
-     * inside a completion callback would deadlock — that is documented
-     * as a misuse on the Rust side. */
-    dispatch_sync(r->queue, ^{
-                  });
-    r->completion_fn = fn;
-    r->completion_user = user;
-    return ANE_OK;
-}
-
-const char* ane_request_last_error(const AneRequest* r) {
-    if (!r) {
-        return "";
-    }
-    /* The worker writes `last_err_msg` BEFORE `atomic_store(has_result,
-     * 1)` (seq_cst). If `has_result` is 0 an eval is still in flight
-     * and the buffer could be mid-write — return "" rather than risk
-     * exposing a partial string. The buffer itself is inline, so even
-     * a torn read cannot dereference freed memory. */
-    if (atomic_load((atomic_int*)&ane_request_deconst(r)->has_result) == 0) {
-        return "";
-    }
-    return r->last_err_msg;
 }
 
 /* ============================================================
@@ -2124,92 +2156,6 @@ AneStatus ane_device_info(AneDeviceInfo* out) {
         }
     }
     return ANE_OK;
-}
-
-int32_t ane_model_num_procedures(const AneModel* m) {
-    if (!m) {
-        return 0;
-    }
-    return m->num_procedures > 0 ? m->num_procedures : 1;
-}
-
-static const ProcSpecs* proc_at(const AneModel* m, int32_t p) {
-    if (!m || p < 0) {
-        return NULL;
-    }
-    if (p == 0) {
-        static __thread ProcSpecs tls;
-        tls.num_inputs = m->num_inputs;
-        tls.num_outputs = m->num_outputs;
-        tls.num_states = m->num_states;
-        tls.input_specs = m->input_specs;
-        tls.output_specs = m->output_specs;
-        tls.state_specs = m->state_specs;
-        tls.input_view = m->input_view;
-        tls.output_view = m->output_view;
-        tls.state_view = m->state_view;
-        return &tls;
-    }
-    if (p - 1 >= (m->num_procedures > 0 ? m->num_procedures - 1 : 0)) {
-        return NULL;
-    }
-    return &m->extra_procs[p - 1];
-}
-
-int32_t ane_model_num_inputs_for_procedure(const AneModel* m, int32_t p) {
-    const ProcSpecs* ps = proc_at(m, p);
-    return ps ? ps->num_inputs : 0;
-}
-int32_t ane_model_num_outputs_for_procedure(const AneModel* m, int32_t p) {
-    const ProcSpecs* ps = proc_at(m, p);
-    return ps ? ps->num_outputs : 0;
-}
-const AneTensorSpec* ane_model_input_spec_for_procedure(const AneModel* m, int32_t p, int32_t i) {
-    const ProcSpecs* ps = proc_at(m, p);
-    if (!ps || i < 0 || i >= ps->num_inputs) {
-        return NULL;
-    }
-    return &ps->input_view[i];
-}
-const AneTensorSpec* ane_model_output_spec_for_procedure(const AneModel* m, int32_t p, int32_t i) {
-    const ProcSpecs* ps = proc_at(m, p);
-    if (!ps || i < 0 || i >= ps->num_outputs) {
-        return NULL;
-    }
-    return &ps->output_view[i];
-}
-size_t ane_model_input_nbytes_for_procedure(const AneModel* m, int32_t p, int32_t i) {
-    const ProcSpecs* ps = proc_at(m, p);
-    if (!ps || i < 0 || i >= ps->num_inputs) {
-        return 0;
-    }
-    return ps->input_specs[i].nbytes;
-}
-size_t ane_model_output_nbytes_for_procedure(const AneModel* m, int32_t p, int32_t i) {
-    const ProcSpecs* ps = proc_at(m, p);
-    if (!ps || i < 0 || i >= ps->num_outputs) {
-        return 0;
-    }
-    return ps->output_specs[i].nbytes;
-}
-
-int32_t ane_model_num_states_for_procedure(const AneModel* m, int32_t p) {
-    const ProcSpecs* ps = proc_at(m, p);
-    return ps ? ps->num_states : 0;
-}
-const AneTensorSpec* ane_model_state_spec_for_procedure(const AneModel* m, int32_t p, int32_t i) {
-    const ProcSpecs* ps = proc_at(m, p);
-    if (!ps || i < 0 || i >= ps->num_states) {
-        return NULL;
-    }
-    return &ps->state_view[i];
-}
-size_t ane_model_state_nbytes_for_procedure(const AneModel* m, int32_t p, int32_t i) {
-    const ProcSpecs* ps = proc_at(m, p);
-    if (!ps || i < 0 || i >= ps->num_states) {
-        return 0;
-    }
-    return ps->state_specs[i].nbytes;
 }
 
 int32_t ane_model_queue_depth(const AneModel* m) {
@@ -2680,16 +2626,16 @@ int32_t ane_shared_events_num_waits(const AneSharedEvents* ev) {
 }
 
 /* The setters below mutate `AneRequest` fields that `build_ane_request`
- * reads on the submit/run path. Rejecting writes while in_flight is what
+ * reads on the submit/run path. Rejecting writes while it is running is what
  * stops a C-side caller from racing with the worker thread (the Rust
  * wrapper takes `&mut self`, so this is purely defense for C callers). */
-#define ANE_REQUEST_SETTER_GUARD(req)            \
-    do {                                         \
-        clear_last_error();                      \
-        if (!(req))                              \
-            return ANE_ERR_INVALID_ARG;          \
-        if (atomic_load(&(req)->in_flight) != 0) \
-            return ANE_ERR_BUSY;                 \
+#define ANE_REQUEST_SETTER_GUARD(req)   \
+    do {                                \
+        clear_last_error();             \
+        if (!(req))                     \
+            return ANE_ERR_INVALID_ARG; \
+        if (is_running(req))            \
+            return ANE_ERR_BUSY;        \
     } while (0)
 
 AneStatus ane_request_set_weights(AneRequest* req, AneBuffer* weights) {
@@ -2698,12 +2644,8 @@ AneStatus ane_request_set_weights(AneRequest* req, AneBuffer* weights) {
     return ANE_OK;
 }
 AneStatus ane_request_set_procedure_index(AneRequest* req, int32_t proc_idx) {
-    if (proc_idx < 0) {
-        return ANE_ERR_INVALID_ARG;
-    }
     ANE_REQUEST_SETTER_GUARD(req);
-    req->procedure_index = proc_idx;
-    return ANE_OK;
+    return proc_idx == req->procedure_index ? ANE_OK : select_procedure(req, proc_idx);
 }
 AneStatus ane_request_set_perf_stats(AneRequest* req, AnePerfStats* ps) {
     ANE_REQUEST_SETTER_GUARD(req);
@@ -2739,11 +2681,16 @@ AneStatus ane_buffer_adopt_iosurface(void* iosurface_ref, size_t nbytes, AneBuff
     if (!ane_private_load() || !g_AneIOSurfaceCls) {
         return ANE_ERR_UNSUPPORTED;
     }
+    IOSurfaceRef s = (IOSurfaceRef)iosurface_ref;
+    if (nbytes > IOSurfaceGetAllocSize(s)) {
+        set_last_error("surface is %zu bytes, smaller than the requested %zu",
+                       IOSurfaceGetAllocSize(s), nbytes);
+        return ANE_ERR_INVALID_ARG;
+    }
     AneBuffer* b = (AneBuffer*)calloc(1, sizeof(AneBuffer));
     if (!b) {
         return ANE_ERR_OOM;
     }
-    IOSurfaceRef s = (IOSurfaceRef)iosurface_ref;
     CFRetain(s);
     b->surface = s;
     b->nbytes = nbytes;
@@ -2759,261 +2706,6 @@ AneStatus ane_buffer_adopt_iosurface(void* iosurface_ref, size_t nbytes, AneBuff
     }
     *out = b;
     return ANE_OK;
-}
-
-static NSDictionary* build_weights_dict(const AneWeightEntry* w, int32_t n,
-                                        NSMutableArray* keepalive) {
-    NSMutableDictionary* d = [NSMutableDictionary dictionary];
-    for (int32_t i = 0; i < n; i++) {
-        if (!w[i].name) {
-            continue;
-        }
-        NSData* blob = nil;
-        if (w[i].path) {
-            NSString* wpath = [NSString stringWithUTF8String:w[i].path];
-            if (wpath) {
-                blob = [NSData dataWithContentsOfFile:wpath];
-            }
-        } else if (w[i].bytes && w[i].nbytes > 0) {
-            blob = [NSData dataWithBytes:w[i].bytes length:w[i].nbytes];
-        }
-        if (!blob) {
-            return nil;
-        }
-        [keepalive addObject:blob];
-        NSString* key = [NSString stringWithUTF8String:w[i].name];
-        if (!key) {
-            return nil;
-        }
-        d[key] = @{@"offset": @0, @"data": blob};
-    }
-    return d;
-}
-
-AneStatus ane_model_open_ex(const AneModelOpenOptionsEx* opts, AneModel** out_model) {
-    clear_last_error();
-    if (!opts || !out_model) {
-        return ANE_ERR_INVALID_ARG;
-    }
-    if (!opts->mil_path && (!opts->mil_bytes || opts->mil_nbytes == 0)) {
-        return ANE_ERR_INVALID_ARG;
-    }
-    if (!ane_private_load()) {
-        return ANE_ERR_UNSUPPORTED;
-    }
-
-    @autoreleasepool {
-        NSData* mil = nil;
-        if (opts->mil_path) {
-            NSString* milPath = [NSString stringWithUTF8String:opts->mil_path];
-            if (!milPath) {
-                return ANE_ERR_INVALID_ARG;
-            }
-            mil = [NSData dataWithContentsOfFile:milPath];
-        } else {
-            mil = [NSData dataWithBytes:opts->mil_bytes length:opts->mil_nbytes];
-        }
-        if (!mil) {
-            return ANE_ERR_IO;
-        }
-
-        AneModel* m = (AneModel*)calloc(1, sizeof(AneModel));
-        if (!m) {
-            return ANE_ERR_OOM;
-        }
-        m->mil_data = [mil retain];
-        m->compile_qos = opts->compile_qos ? opts->compile_qos : ANE_QOS_DEFAULT;
-        m->extra_weights_data = [[NSMutableArray alloc] init];
-
-        NSDictionary* wdict = nil;
-        if (opts->n_weights > 0 && opts->weights) {
-            wdict = build_weights_dict(opts->weights, opts->n_weights, m->extra_weights_data);
-            if (!wdict) {
-                ane_model_close(m);
-                return ANE_ERR_IO;
-            }
-        } else {
-            wdict = @{};
-        }
-        if (opts->n_weights > 0 && wdict.count > 0) {
-            id first_key = wdict.allKeys.firstObject;
-            NSDictionary* first = first_key ? wdict[first_key] : nil;
-            id data = first ? first[@"data"] : nil;
-            if ([data isKindOfClass:[NSData class]]) {
-                m->weights_data = [data retain];
-            }
-        }
-
-        id descriptor = nil;
-        SEL ctor = sel_getUid("modelWithMILText:weights:optionsPlist:");
-        descriptor = ((id(*)(Class, SEL, id, id, id))objc_msgSend)(g_AneDescriptorCls, ctor, mil,
-                                                                   wdict, nil);
-        if (!descriptor && !opts->is_mil_model) {
-            SEL alt = sel_getUid("modelWithNetworkDescription:weights:optionsPlist:");
-            if ([g_AneDescriptorCls respondsToSelector:alt]) {
-                descriptor = ((id(*)(Class, SEL, id, id, id))objc_msgSend)(g_AneDescriptorCls, alt,
-                                                                           mil, wdict, nil);
-            }
-        }
-        if (!descriptor) {
-            ane_model_close(m);
-            return ANE_ERR_COMPILE;
-        }
-        m->descriptor = [descriptor retain];
-
-        m->in_memory_model = ((id(*)(Class, SEL, id))objc_msgSend)(
-            g_AneInMemoryCls, sel_getUid("inMemoryModelWithDescriptor:"), m->descriptor);
-        if (!m->in_memory_model) {
-            ane_model_close(m);
-            return ANE_ERR_COMPILE;
-        }
-        [m->in_memory_model retain];
-
-        NSError* e = nil;
-        BOOL cache_hit = NO;
-        SEL exists_sel = sel_getUid("compiledModelExists");
-        if ([m->in_memory_model respondsToSelector:exists_sel]) {
-            cache_hit = ((BOOL(*)(id, SEL))objc_msgSend)(m->in_memory_model, exists_sel);
-        }
-        m->cache_hit = cache_hit ? true : false;
-
-        if (!cache_hit) {
-            id hxid = ((id(*)(id, SEL))objc_msgSend)(m->in_memory_model,
-                                                     sel_getUid("hexStringIdentifier"));
-            m->hex_id = [hxid retain];
-            m->temp_dir =
-                [[NSTemporaryDirectory() stringByAppendingPathComponent:m->hex_id] retain];
-            NSFileManager* fm = [NSFileManager defaultManager];
-            [fm createDirectoryAtPath:[m->temp_dir stringByAppendingPathComponent:@"weights"]
-                withIntermediateDirectories:YES
-                                 attributes:nil
-                                      error:nil];
-            [mil writeToFile:[m->temp_dir stringByAppendingPathComponent:@"model.mil"]
-                  atomically:YES];
-            // NOLINTNEXTLINE(cppcoreguidelines-init-variables): fast-enumeration loop variable is bound by the `in` clause
-            for (NSString* key in [wdict allKeys]) {
-                NSDictionary* sub = wdict[key];
-                NSData* data = sub[@"data"];
-                NSString* leaf = [[key componentsSeparatedByString:@"/"] lastObject];
-                if (!leaf || ![data isKindOfClass:[NSData class]]) {
-                    continue;
-                }
-                NSString* path = [m->temp_dir
-                    stringByAppendingPathComponent:[@"weights"
-                                                       stringByAppendingPathComponent:leaf]];
-                [data writeToFile:path atomically:YES];
-            }
-            BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, NSError**))objc_msgSend)(
-                m->in_memory_model, sel_getUid("compileWithQoS:options:error:"),
-                (unsigned int)m->compile_qos, @{}, &e);
-            if (!ok) {
-                ane_model_close(m);
-                return ANE_ERR_COMPILE;
-            }
-        }
-
-        BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, NSError**))objc_msgSend)(
-            m->in_memory_model, sel_getUid("loadWithQoS:options:error:"),
-            (unsigned int)m->compile_qos, @{}, &e);
-        if (!ok) {
-            ane_model_close(m);
-            return ANE_ERR_LOAD;
-        }
-        atomic_store(&m->loaded, true);
-
-        AneStatus dst = derive_specs_from_attrs(m->in_memory_model, m);
-        if (dst != ANE_OK) {
-            ane_model_close(m);
-            return dst;
-        }
-
-        m->client = make_ane_client();
-        if (!m->client) {
-            ane_model_close(m);
-            return ANE_ERR_INTERNAL;
-        }
-
-        *out_model = m;
-        return ANE_OK;
-    }
-}
-
-AneStatus ane_model_open_file(const AneModelFileOpenOptions* opts, AneModel** out_model) {
-    clear_last_error();
-    if (!opts || !out_model || !opts->model_url) {
-        return ANE_ERR_INVALID_ARG;
-    }
-    if (!ane_private_load() || !g_AneModelCls) {
-        return ANE_ERR_UNSUPPORTED;
-    }
-
-    @autoreleasepool {
-        NSString* p = [NSString stringWithUTF8String:opts->model_url];
-        NSURL* url = [p hasPrefix:@"file:"] ? [NSURL URLWithString:p] : [NSURL fileURLWithPath:p];
-        NSString* key =
-            opts->cache_key ? [NSString stringWithUTF8String:opts->cache_key] : @"default";
-        id mdl = nil;
-        if (opts->cache_url_identifier) {
-            NSString* ci = [NSString stringWithUTF8String:opts->cache_url_identifier];
-            SEL s = sel_getUid("modelAtURLWithCacheURLIdentifier:key:cacheURLIdentifier:");
-            if ([g_AneModelCls respondsToSelector:s]) {
-                mdl = ((id(*)(Class, SEL, id, id, id))objc_msgSend)(g_AneModelCls, s, url, key, ci);
-            }
-        }
-        if (!mdl) {
-            mdl = ((id(*)(Class, SEL, id, id))objc_msgSend)(
-                g_AneModelCls, sel_getUid("modelAtURL:key:"), url, key);
-        }
-        if (!mdl) {
-            return ANE_ERR_LOAD;
-        }
-
-        AneModel* m = (AneModel*)calloc(1, sizeof(AneModel));
-        if (!m) {
-            return ANE_ERR_OOM;
-        }
-        m->in_memory_model = [mdl retain];
-        m->compile_qos = opts->compile_qos ? opts->compile_qos : ANE_QOS_DEFAULT;
-
-        NSError* e = nil;
-        id client = make_ane_client();
-        if (!client) {
-            ane_model_close(m);
-            return ANE_ERR_INTERNAL;
-        }
-        BOOL ok = ((BOOL(*)(id, SEL, id, id, unsigned int, NSError**))objc_msgSend)(
-            client, sel_getUid("loadModel:options:qos:error:"), m->in_memory_model, @{},
-            (unsigned int)m->compile_qos, &e);
-        if (!ok) {
-            set_last_error("open_file loadModel: %s",
-                           e ? [[e localizedDescription] UTF8String] : "<no error>");
-            [client release];
-            ane_model_close(m);
-            return ANE_ERR_LOAD;
-        }
-        atomic_store(&m->loaded, true);
-        m->client = client;
-
-        AneStatus dst = derive_specs_from_attrs(m->in_memory_model, m);
-        if (dst != ANE_OK) {
-            ane_model_close(m);
-            return dst;
-        }
-
-        *out_model = m;
-        return ANE_OK;
-    }
-}
-
-/* The real-time scheduling class is entered per-thread via
- * `ane_realtime_task_begin`/`_end`, not at open time, so these are
- * currently thin pass-throughs kept as distinct entry points for the
- * QoS wiring that will eventually differ. */
-AneStatus ane_model_open_realtime(const AneModelOpenOptions* opts, AneModel** out_model) {
-    return ane_model_open(opts, out_model);
-}
-AneStatus ane_model_open_realtime_ex(const AneModelOpenOptionsEx* opts, AneModel** out_model) {
-    return ane_model_open_ex(opts, out_model);
 }
 
 /* `_ANEVirtualClient` is unreachable from unsigned binaries
@@ -3056,6 +2748,15 @@ AneStatus ane_realtime_task_end(void) {
     return realtime_task("endRealTimeTask");
 }
 
+static bool all_bound(const Slot* slots, int32_t count) {
+    for (int32_t i = 0; i < count; i++) {
+        if (!slots[i].bound) {
+            return false;
+        }
+    }
+    return true;
+}
+
 AneStatus ane_chain_create(const AneChainStep* steps, int32_t n_steps, AneChain** out) {
     clear_last_error();
     if (!steps || n_steps <= 0 || !out) {
@@ -3067,18 +2768,19 @@ AneStatus ane_chain_create(const AneChainStep* steps, int32_t n_steps, AneChain*
     /* Every step must share the same model — the chain dispatch goes
      * through a single `_ANEClient.doEnqueueSetsWithModel:`, so mixing
      * models would silently drop all but the first model's stages. */
-    if (!steps[0].request) {
-        return ANE_ERR_INVALID_ARG;
+    for (int32_t i = 0; i < n_steps; i++) {
+        const AneRequest* rq = steps[i].request;
+        if (!rq || rq->model != steps[0].request->model) {
+            set_last_error("chain step %d: null request, or one from another model", i);
+            return ANE_ERR_INVALID_ARG;
+        }
+        if (!all_bound(rq->inputs, rq->proc->inputs.count) ||
+            !all_bound(rq->outputs, rq->proc->outputs.count)) {
+            set_last_error("chain step %d: every input and output must be bound", i);
+            return ANE_ERR_INVALID_ARG;
+        }
     }
     AneModel* anchor = steps[0].request->model;
-    for (int32_t i = 1; i < n_steps; i++) {
-        if (!steps[i].request) {
-            return ANE_ERR_INVALID_ARG;
-        }
-        if (steps[i].request->model != anchor) {
-            return ANE_ERR_INVALID_ARG;
-        }
-    }
     AneChain* c = (AneChain*)calloc(1, sizeof(AneChain));
     if (!c) {
         return ANE_ERR_OOM;
@@ -3097,15 +2799,13 @@ AneStatus ane_chain_create(const AneChainStep* steps, int32_t n_steps, AneChain*
              * and its members carry a -symbolIndex (stub installed at
              * load time). */
             NSMutableArray* inSets = [NSMutableArray array];
-            for (int32_t k = 0; k < rq->model->num_inputs; k++) {
-                AneBuffer* b = rq->input_bound[k];
-                if (!b) {
-                    continue;
-                }
-                objc_setAssociatedObject(b->wrapper, &g_ane_symbol_index_key, @((unsigned int)k),
+            for (int32_t k = 0; k < rq->proc->inputs.count; k++) {
+                AneBuffer* b = rq->inputs[k].bound;
+                NSNumber* symbol = rq->proc->inputs.symbols[(NSUInteger)k];
+                objc_setAssociatedObject(b->wrapper, &g_ane_symbol_index_key, symbol,
                                          OBJC_ASSOCIATION_RETAIN);
                 NSArray* set = @[b->wrapper];
-                objc_setAssociatedObject(set, &g_ane_symbol_index_key, @((unsigned int)k),
+                objc_setAssociatedObject(set, &g_ane_symbol_index_key, symbol,
                                          OBJC_ASSOCIATION_RETAIN);
                 [inSets addObject:set];
             }
@@ -3115,12 +2815,10 @@ AneStatus ane_chain_create(const AneChainStep* steps, int32_t n_steps, AneChain*
              * `outputBuffer`; `statsSurRef` may reuse the same
              * IOSurface wrapper (per probing). */
             NSMutableArray* outSets = [NSMutableArray array];
-            for (int32_t k = 0; k < rq->model->num_outputs; k++) {
-                AneBuffer* b = rq->output_bound[k];
-                if (!b) {
-                    continue;
-                }
-                objc_setAssociatedObject(b->wrapper, &g_ane_symbol_index_key, @((unsigned int)k),
+            for (int32_t k = 0; k < rq->proc->outputs.count; k++) {
+                AneBuffer* b = rq->outputs[k].bound;
+                NSNumber* symbol = rq->proc->outputs.symbols[(NSUInteger)k];
+                objc_setAssociatedObject(b->wrapper, &g_ane_symbol_index_key, symbol,
                                          OBJC_ASSOCIATION_RETAIN);
                 NSArray* inner = @[b->wrapper];
                 SEL ctorO = sel_getUid("objectWithstatsSurRef:outputBuffer:");
@@ -3130,7 +2828,7 @@ AneStatus ane_chain_create(const AneChainStep* steps, int32_t n_steps, AneChain*
                     free(c);
                     return ANE_ERR_INTERNAL;
                 }
-                objc_setAssociatedObject(setWrap, &g_ane_symbol_index_key, @((unsigned int)k),
+                objc_setAssociatedObject(setWrap, &g_ane_symbol_index_key, symbol,
                                          OBJC_ASSOCIATION_RETAIN);
                 [outSets addObject:setWrap];
             }
@@ -3165,29 +2863,29 @@ AneStatus ane_chain_create(const AneChainStep* steps, int32_t n_steps, AneChain*
     return ANE_OK;
 }
 
+/* The model object to send to `aned`, or nil with the last error set. XPC throws
+ * on an object that is not NSSecureCoding, which `_ANEInMemoryModel` is not, so
+ * every call that crosses to `aned` gets its model from here.
+ *
+ * An `_ANEModel` handle exists only in processes with Apple's
+ * entitlements: `aned` demands a sandbox extension for the model's bundle. */
+static id model_for_xpc(const AneModel* m) {
+    id model = m->xpc_model ? m->xpc_model : m->in_memory_model;
+    if (![model conformsToProtocol:@protocol(NSSecureCoding)]) {
+        set_last_error("the model cannot be sent to aned: it is not NSSecureCoding, and this "
+                       "process could not obtain an _ANEModel handle for it");
+        return nil;
+    }
+    return model;
+}
+
 AneStatus ane_chain_prepare(AneChain* chain, AneQoS qos) {
     clear_last_error();
     if (!chain || !chain->model || !chain->model->client) {
         return ANE_ERR_INVALID_ARG;
     }
-    /* Chain dispatch always crosses the XPC boundary to `aned`. The
-     * model must be NSSecureCoding-conformant (`_ANEModel`, not
-     * `_ANEInMemoryModel`). The bridge populates `xpc_model` at open
-     * time via `+modelWithCacheURLIdentifier:` when possible.
-     *
-     * NOTE on entitlements: even when both the model object and the
-     * request structure are well-formed, `aned` requires a sandbox
-     * extension for the model's underlying bundle path. Standard
-     * user binaries without the requisite Apple entitlements receive
-     * a silent `loadModel`/`prepareChaining` failure. The chain API
-     * is exposed for clients that run in an appropriately entitled
-     * process. */
-    id model_for_xpc =
-        chain->model->xpc_model ? chain->model->xpc_model : chain->model->in_memory_model;
-    if (![model_for_xpc conformsToProtocol:@protocol(NSSecureCoding)]) {
-        set_last_error("ane_chain_prepare: the loaded model is not NSSecureCoding-"
-                       "conformant and the cache-derived _ANEModel handle could not "
-                       "be obtained.");
+    id model = model_for_xpc(chain->model);
+    if (!model) {
         return ANE_ERR_UNSUPPORTED;
     }
     @autoreleasepool {
@@ -3201,7 +2899,7 @@ AneStatus ane_chain_prepare(AneChain* chain, AneQoS qos) {
             return ANE_ERR_UNSUPPORTED;
         }
         BOOL ok = ((BOOL(*)(id, SEL, id, id, id, unsigned int, NSError**))objc_msgSend)(
-            chain->model->client, s, model_for_xpc, @{}, first, (qos ? qos : ANE_QOS_DEFAULT), &e);
+            chain->model->client, s, model, @{}, first, (qos ? qos : ANE_QOS_DEFAULT), &e);
         if (!ok) {
             if (e) {
                 set_last_error("chain prepare: %s", [[e localizedDescription] UTF8String]);
@@ -3217,6 +2915,10 @@ AneStatus ane_chain_enqueue(AneChain* chain, AneQoS qos) {
     if (!chain || !chain->model || !chain->model->client) {
         return ANE_ERR_INVALID_ARG;
     }
+    id model = model_for_xpc(chain->model);
+    if (!model) {
+        return ANE_ERR_UNSUPPORTED;
+    }
     int expected = 0;
     if (!atomic_compare_exchange_strong(&chain->in_flight, &expected, 1)) {
         return ANE_ERR_BUSY;
@@ -3228,11 +2930,8 @@ AneStatus ane_chain_enqueue(AneChain* chain, AneQoS qos) {
             atomic_store(&chain->in_flight, 0);
             return ANE_ERR_UNSUPPORTED;
         }
-        id model_for_xpc =
-            chain->model->xpc_model ? chain->model->xpc_model : chain->model->in_memory_model;
         BOOL ok = ((BOOL(*)(id, SEL, id, id, id, unsigned int, NSError**))objc_msgSend)(
-            chain->model->client, s, model_for_xpc, chain->req_obj, @{},
-            (qos ? qos : ANE_QOS_DEFAULT), &e);
+            chain->model->client, s, model, chain->req_obj, @{}, (qos ? qos : ANE_QOS_DEFAULT), &e);
         chain->last_status = ok ? ANE_OK : ANE_ERR_EVAL;
         atomic_store(&chain->in_flight, 0);
         return chain->last_status;
@@ -3387,19 +3086,12 @@ AneStatus ane_model_reset_on_unload(AneModel* m) {
 
 AneStatus ane_model_unload(AneModel* m) {
     clear_last_error();
-    if (!m || !m->in_memory_model || !atomic_load(&m->loaded)) {
+    if (!m) {
+        set_last_error("null model");
         return ANE_ERR_INVALID_ARG;
     }
     @autoreleasepool {
-        NSError* e = nil;
-        BOOL ok = ((BOOL(*)(id, SEL, unsigned int, NSError**))objc_msgSend)(
-            m->in_memory_model, sel_getUid("unloadWithQoS:error:"),
-            (m->compile_qos ? m->compile_qos : ANE_QOS_DEFAULT), &e);
-        if (!ok) {
-            return ANE_ERR_INTERNAL;
-        }
-        atomic_store(&m->loaded, false);
-        return ANE_OK;
+        return unload_program(m);
     }
 }
 
@@ -3415,17 +3107,8 @@ AneStatus ane_model_new_instance(AneModel* src, const AneModelInstanceParams* pa
     if (!mipCls || !pdCls) {
         return ANE_ERR_UNSUPPORTED;
     }
-    /* `loadModelNewInstance:` goes through XPC to aned. The model
-     * argument must be NSSecureCoding-conformant; `_ANEInMemoryModel`
-     * isn't. Refuse cleanly. The full-fidelity path requires an
-     * NSSecureCoding `_ANEModel` whose underlying bundle can be
-     * resolved by the daemon — entitlements that standard user
-     * binaries don't carry. */
-    id model_for_xpc = src->xpc_model ? src->xpc_model : src->in_memory_model;
-    if (![model_for_xpc conformsToProtocol:@protocol(NSSecureCoding)]) {
-        set_last_error("ane_model_new_instance: requires an NSSecureCoding-conformant "
-                       "model (file-opened _ANEModel with daemon-trusted bundle path); "
-                       "the in-memory descriptor path cannot cross the XPC boundary.");
+    id model = model_for_xpc(src);
+    if (!model) {
         return ANE_ERR_UNSUPPORTED;
     }
     @autoreleasepool {
@@ -3442,9 +3125,8 @@ AneStatus ane_model_new_instance(AneModel* src, const AneModelInstanceParams* pa
          * params during load. For a plain "clone" instance with no
          * per-procedure overrides, build one empty entry per
          * procedure. */
-        int32_t nproc = src->num_procedures > 0 ? src->num_procedures : 1;
-        NSMutableArray* parr = [NSMutableArray arrayWithCapacity:(NSUInteger)nproc];
-        for (int32_t i = 0; i < nproc; i++) {
+        NSMutableArray* parr = [NSMutableArray arrayWithCapacity:(NSUInteger)src->num_procs];
+        for (int32_t i = 0; i < src->num_procs; i++) {
             NSNumber* idx_obj =
                 @(i); // NOLINT(readability-redundant-parentheses): @() boxing requires parens
             id pd = ((id(*)(Class, SEL, id, id))objc_msgSend)(
@@ -3462,7 +3144,7 @@ AneStatus ane_model_new_instance(AneModel* src, const AneModelInstanceParams* pa
         }
 
         BOOL ok = ((BOOL(*)(id, SEL, id, id, id, unsigned int, NSError**))objc_msgSend)(
-            src->client, s, model_for_xpc, @{}, inst_params, (qos ? qos : ANE_QOS_DEFAULT), &e);
+            src->client, s, model, @{}, inst_params, (qos ? qos : ANE_QOS_DEFAULT), &e);
         if (!ok) {
             if (e) {
                 set_last_error("new_instance loadModelNewInstance: %s",
@@ -3480,7 +3162,7 @@ AneStatus ane_model_new_instance(AneModel* src, const AneModelInstanceParams* pa
         m->compile_qos = qos ? qos : ANE_QOS_DEFAULT;
         atomic_store(&m->loaded, true);
         m->is_secondary_instance = true;
-        AneStatus dst = derive_specs_from_attrs(m->in_memory_model, m);
+        AneStatus dst = parse_loaded_schema(m);
         if (dst != ANE_OK) {
             ane_model_close(m);
             return dst;
@@ -3552,12 +3234,8 @@ AneStatus ane_model_apply_session_hint(AneModel* m, const AneSessionHint* h,
     if (out_report_json) {
         *out_report_json = NULL;
     }
-    /* Like `loadModel:`, `sessionHintWithModel:` XPC-encodes the model
-     * argument; in-memory models are rejected at the encoder. */
-    id model_for_xpc = m->xpc_model ? m->xpc_model : m->in_memory_model;
-    if (![model_for_xpc conformsToProtocol:@protocol(NSSecureCoding)]) {
-        set_last_error("ane_model_apply_session_hint: requires an NSSecureCoding-"
-                       "conformant model; in-memory descriptor cannot cross XPC.");
+    id model = model_for_xpc(m);
+    if (!model) {
         return ANE_ERR_UNSUPPORTED;
     }
     @autoreleasepool {
@@ -3571,7 +3249,7 @@ AneStatus ane_model_apply_session_hint(AneModel* m, const AneSessionHint* h,
          * dictionary the framework populates. */
         NSMutableDictionary* report = [NSMutableDictionary dictionary];
         BOOL ok = ((BOOL(*)(id, SEL, id, id, id, id, NSError**))objc_msgSend)(
-            m->client, s, model_for_xpc, hint_num, @{}, report, &e);
+            m->client, s, model, hint_num, @{}, report, &e);
         if (!ok) {
             if (e) {
                 set_last_error("sessionHintWithModel: %s", [[e localizedDescription] UTF8String]);
@@ -3593,81 +3271,6 @@ AneStatus ane_model_apply_session_hint(AneModel* m, const AneSessionHint* h,
                 }
             }
         }
-        return ANE_OK;
-    }
-}
-
-AneStatus ane_model_open_file_ex(const AneModelFileOpenOptionsEx* opts, AneModel** out_model) {
-    clear_last_error();
-    if (!opts || !out_model || !opts->base.model_url) {
-        return ANE_ERR_INVALID_ARG;
-    }
-    if (!ane_private_load() || !g_AneModelCls) {
-        return ANE_ERR_UNSUPPORTED;
-    }
-
-    @autoreleasepool {
-        NSString* p = [NSString stringWithUTF8String:opts->base.model_url];
-        NSURL* url = [p hasPrefix:@"file:"] ? [NSURL URLWithString:p] : [NSURL fileURLWithPath:p];
-        NSString* key = opts->base.cache_key ? [NSString stringWithUTF8String:opts->base.cache_key]
-                                             : @"default";
-
-        id mdl = nil;
-        if (opts->mps_constants_id) {
-            SEL s = sel_getUid("modelAtURL:key:mpsConstants:");
-            if ([g_AneModelCls respondsToSelector:s]) {
-                mdl = ((id(*)(Class, SEL, id, id, id))objc_msgSend)(g_AneModelCls, s, url, key,
-                                                                    (id)opts->mps_constants_id);
-            }
-        }
-        if (!mdl && opts->model_attributes_id) {
-            SEL s = sel_getUid("modelAtURL:key:modelAttributes:");
-            if ([g_AneModelCls respondsToSelector:s]) {
-                mdl = ((id(*)(Class, SEL, id, id, id))objc_msgSend)(g_AneModelCls, s, url, key,
-                                                                    (id)opts->model_attributes_id);
-            }
-        }
-        if (!mdl) {
-            mdl = ((id(*)(Class, SEL, id, id))objc_msgSend)(
-                g_AneModelCls, sel_getUid("modelAtURL:key:"), url, key);
-        }
-        if (!mdl) {
-            return ANE_ERR_LOAD;
-        }
-
-        AneModel* m = (AneModel*)calloc(1, sizeof(AneModel));
-        if (!m) {
-            return ANE_ERR_OOM;
-        }
-        m->in_memory_model = [mdl retain];
-        m->compile_qos = opts->base.compile_qos ? opts->base.compile_qos : ANE_QOS_DEFAULT;
-
-        NSError* e = nil;
-        id client = make_ane_client();
-        if (!client) {
-            ane_model_close(m);
-            return ANE_ERR_INTERNAL;
-        }
-        BOOL ok = ((BOOL(*)(id, SEL, id, id, unsigned int, NSError**))objc_msgSend)(
-            client, sel_getUid("loadModel:options:qos:error:"), m->in_memory_model, @{},
-            (unsigned int)m->compile_qos, &e);
-        if (!ok) {
-            set_last_error("open_file loadModel: %s",
-                           e ? [[e localizedDescription] UTF8String] : "<no error>");
-            [client release];
-            ane_model_close(m);
-            return ANE_ERR_LOAD;
-        }
-        atomic_store(&m->loaded, true);
-        m->client = client;
-
-        AneStatus dst = derive_specs_from_attrs(m->in_memory_model, m);
-        if (dst != ANE_OK) {
-            ane_model_close(m);
-            return dst;
-        }
-
-        *out_model = m;
         return ANE_OK;
     }
 }

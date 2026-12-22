@@ -119,3 +119,13 @@ BOOL ane_private_load(void) {
     });
     return ok;
 }
+
+NSURL* ane_file_url(const char* text) {
+    NSString* path = [NSString stringWithUTF8String:text];
+    if (path.length == 0) {
+        return nil;
+    }
+    NSURL* url =
+        [path hasPrefix:@"file:"] ? [NSURL URLWithString:path] : [NSURL fileURLWithPath:path];
+    return url.path.length > 0 ? url : nil;
+}

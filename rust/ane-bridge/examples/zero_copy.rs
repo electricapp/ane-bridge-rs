@@ -125,7 +125,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Read the output directly out of the mapped output IOSurface.
     let out_ref = req.output_buffer_mut(0).expect("output bound");
-    let ok = out_ref.with_locked(BufferAccess::Read, |bytes| {
+    let ok = out_ref.with_read(|bytes| {
         let mut all_ok = true;
         for (i, chunk) in bytes.as_chunks::<4>().0.iter().take(8).enumerate() {
             let v = f32::from_le_bytes(*chunk);

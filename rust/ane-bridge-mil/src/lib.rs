@@ -21,18 +21,17 @@
 //!
 //! # The builder rejects what the hardware mishandles
 //!
-//! The framework accepts less MIL than MIL describes, and one of its
-//! restrictions is violated silently: an output width that is not a multiple of
-//! 32 runs and returns mis-strided rows. The builder panics on that and on four
-//! other cases rather than letting them reach the compiler.
+//! The framework accepts less MIL than MIL describes, and it reports the
+//! difference badly or not at all. The builder panics instead:
 //!
-//! | rejected                              | because                                               |
-//! | ------------------------------------- | ----------------------------------------------------- |
-//! | boundary width off [`WIDTH_ALIGN`]    | rows come back mis-strided, with no error             |
-//! | kernel wider than [`MAX_CONV_KERNEL`] | `CompilationFailure`                                  |
-//! | fp32 arithmetic                       | the ANE computes in fp16; cast at the boundary        |
-//! | a strided dense convolution           | runs at ~40% of the machine's bandwidth               |
-//! | an op no output can reach             | dead subgraphs are compiled, and some fail to compile |
+//! | rejected                                | because                                               |
+//! | --------------------------------------- | ----------------------------------------------------- |
+//! | any op but `cast` on fp32 or int32      | `CompilationFailure`; cast at the boundary            |
+//! | kernel wider than [`MAX_CONV_KERNEL`]   | `CompilationFailure`                                  |
+//! | a [`Val`] from another [`Graph`]        | it would silently read an unrelated tensor            |
+//! | a constant too large for fp16           | it would silently become infinity                     |
+//! | a strided dense convolution             | runs at ~40% of the machine's bandwidth               |
+//! | an op no output can reach               | dead subgraphs are compiled, and some fail to compile |
 //!
 //! Every panic names the call that caused it. Left to the framework, the same
 //! mistakes surface as `InvalidMILProgram` against a generated identifier, or

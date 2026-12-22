@@ -131,8 +131,7 @@ fn drop_bound_output_buffer_no_uaf() {
 
 /// `submit()` returns sync-Err when an input isn't bound. A subsequent
 /// `wait()` must immediately observe the request as "done with error"
-/// — the C side's fail path sets `has_result=1` + `in_flight=0` and
-/// `wait`'s fast path returns without touching the semaphore.
+/// — the C side's fail path finishes the request like any other eval.
 ///
 /// Verified deterministically via `wait(0)` (poll mode): with a zero
 /// timeout the implementation either reports the captured status (if
@@ -158,7 +157,7 @@ fn submit_without_binding_leaves_request_done_for_wait_poll() {
             poll.as_ref().err().map(|e| e.status),
             Some(ane_bridge::sys::AneStatus::NotDone),
         ),
-        "wait(0) reported NotDone — submit-fail did not publish has_result/in_flight: {poll:?}",
+        "wait(0) reported NotDone — the failed submit left the request running: {poll:?}",
     );
 
     // The same condition reflected through is_done — both must agree.
@@ -301,10 +300,8 @@ fn rebind_same_slot_drops_previous_once() {
     req.run(QoS::Default).unwrap();
 }
 
-/// A failed `submit_async` (e.g., input not bound) installs its
-/// completion callback successfully but the subsequent `submit`
-/// returns Err. The next legitimate `submit_async` must clean up the
-/// stale callback and not get confused. Concretely: a subsequent
+/// A refused `submit_async` (e.g., input not bound) must take back the
+/// listener it handed to the C side and leave nothing behind: a subsequent
 /// successful `submit_async + await` must observe its OWN result,
 /// not anything left over from the failed attempt.
 #[test]
@@ -332,8 +329,7 @@ fn submit_async_failure_then_retry_is_clean() {
     let model = open_identity();
     let mut req = model.request().unwrap();
 
-    // First attempt: no input bound — `submit` inside `submit_async`
-    // fails after `on_complete` already installed the callback.
+    // First attempt: no input bound, so the submission is refused.
     let first = req.submit_async(QoS::Default);
     assert!(first.is_err(), "expected submit_async to fail before bind");
 
@@ -358,9 +354,7 @@ fn submit_async_failure_then_retry_is_clean() {
 
     let out_ref = req.output_buffer_mut(0).expect("output bound + done");
     let v = out_ref
-        .with_locked(ane_bridge::BufferAccess::Read, |b| {
-            f32::from_le_bytes(b[4..8].try_into().unwrap())
-        })
+        .with_read(|b| f32::from_le_bytes(b[4..8].try_into().unwrap()))
         .unwrap();
     assert!(
         (v - 0.01).abs() < 1e-2,

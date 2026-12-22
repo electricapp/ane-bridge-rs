@@ -24,6 +24,7 @@
 #include <string.h>
 
 #include "ane_bridge.h" /* AneStatus */
+#import "ane_private.h" /* ane_file_url */
 
 /* ------------------------------------------------------------------ */
 /* Error reporting. Per-thread, mirroring ane_bridge.m's pthread-key   */
@@ -257,8 +258,11 @@ AneStatus ane_state_model_open(const char* model_url, AneStateModel** out_model)
         return ANE_ERR_INVALID_ARG;
     }
     @autoreleasepool {
-        NSString* p = [NSString stringWithUTF8String:model_url];
-        NSURL* url = [p hasPrefix:@"file:"] ? [NSURL URLWithString:p] : [NSURL fileURLWithPath:p];
+        NSURL* url = ane_file_url(model_url);
+        if (!url) {
+            state_err("model path is not UTF-8 or names no file");
+            return ANE_ERR_INVALID_ARG;
+        }
         NSError* e = nil;
         if ([[url path] hasSuffix:@".mlpackage"]) {
             NSURL* compiled = [MLModel compileModelAtURL:url error:&e];

@@ -1,9 +1,8 @@
 # What the ANE will run, and what it costs
 
 MIL text is this crate's input contract, and the framework accepts a good
-deal less than MIL describes. Some of what it rejects it rejects loudly at
-compile; some it accepts and then fails at dispatch; and one case runs
-happily and returns wrong data. None of it is documented by Apple.
+deal less than MIL describes, mostly by failing the compile without saying
+which statement was at fault. None of it is documented by Apple.
 
 Everything below is direct measurement on Apple M5 under macOS 26.5.2,
 through this crate's dispatch path. The timings come from a streaming
@@ -25,26 +24,34 @@ where it is one enormous matmul.
 
 ## Hard constraints
 
-`ane-bridge-mil` enforces the mechanical ones — width alignment, kernel width,
-fp32 arithmetic, strided dense convolutions and dead ops — at the builder, so a
-graph written through it cannot reach the compiler in a state the table below
-describes.
+`ane-bridge-mil` enforces the mechanical ones — kernel width, fp16 operands,
+strided dense convolutions and dead ops — at the builder, so a graph written
+through it cannot reach the compiler in a state the table below describes.
 
-| Constraint                               | Detail                                                                                                                                                                                                                                                                                                                                    |
-| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Conv kernel width ≤ 15                   | `KW >= 16` fails with `CompilationFailure` at every padding style and grouping.                                                                                                                                                                                                                                                          |
-| Output width must be a multiple of 32    | Silent when violated. Narrower than 32 compiles and then fails at dispatch. Not a multiple of 32 may _run and return wrong data_: rows are laid out at the next multiple of 32 while the schema still reports the requested width, so channel `k` is read from where `k+1` begins. `[1, 100, 1, 4082]` comes back with a row stride of 4096. |
-| Input width must be a multiple of 32 too | An unaligned input width fails at dispatch.                                                                                                                                                                                                                                                                                              |
-| Ports are reordered                      | The framework does not preserve MIL output order. A graph declaring `(audio, power)` hands back `power` at port 0. Resolve every port by name.                                                                                                                                                                                           |
-| fp16 compute only                        | fp32 arithmetic is rejected. fp32 is fine at the boundary if immediately `cast`.                                                                                                                                                                                                                                                         |
-| Static shapes only                       | Any `?` dimension yields `InvalidMILProgram`.                                                                                                                                                                                                                                                                                            |
-| Rank 4 `[N, C, H, W]`                    | The I/O schema is canonicalized to NCHW whatever the MIL declares.                                                                                                                                                                                                                                                                       |
-| No transcendentals                       | No `sin`, `cos`, `exp`, `log`, `sqrt`, `atan`. Compose from `mul`/`add`/`sub`/`relu`/`real_div`.                                                                                                                                                                                                                                          |
-| `reduce_mean` is unusable                | A graph containing it passes `ANECCompile` and then fails at dispatch. Reduce with a cascade of strided averaging convolutions instead.                                                                                                                                                                                                  |
-| No dead code                             | An unused subgraph that reduces to width 1 makes the whole program fail to compile.                                                                                                                                                                                                                                                      |
-| No resident state                        | State ops are rejected on this path. A streaming filter's history must be passed in as an input. (`StateModel` is a separate, CoreML-backed path — see the README.)                                                                                                                                                                      |
-| Graph must be ANE-eligible               | A purely elementwise program can be left on the CPU and refused at load. Anchor it with a `conv`, `linear` or `matmul`.                                                                                                                                                                                                                  |
-| `buildInfo` on one line                  | The MIL parser rejects a line break inside it.                                                                                                                                                                                                                                                                                           |
+| Constraint                 | Detail                                                                                                                                                               |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Conv kernel width ≤ 15     | `KW >= 16` fails with `CompilationFailure` at every padding style and grouping.                                                                                      |
+| Ports are reordered        | The framework does not preserve MIL output order. A graph declaring `(audio, power)` hands back `power` at port 0. Resolve every port by name.                       |
+| fp16 compute only          | Any op but `cast` on an fp32 or int32 tensor is rejected, `reshape`, `transpose`, `slice` and `concat` included. fp32 is fine at the boundary if immediately `cast`. |
+| Static shapes only         | Any `?` dimension yields `InvalidMILProgram`.                                                                                                                        |
+| Rank 4 `[N, C, H, W]`      | The I/O schema is canonicalized to NCHW whatever the MIL declares.                                                                                                   |
+| No dead code               | An unused subgraph that reduces to width 1 makes the whole program fail to compile.                                                                                  |
+| No resident state          | State ops are rejected on this path. A streaming filter's history must be passed in as an input. (`StateModel` is a separate, CoreML-backed path — see the README.)  |
+| Graph must be ANE-eligible | A purely elementwise program can be left on the CPU and refused at load. Anchor it with a `conv`, `linear` or `matmul`.                                              |
+| `buildInfo` on one line    | The MIL parser rejects a line break inside it.                                                                                                                       |
+
+### Not constraints
+
+Earlier versions of this page listed these. They run correctly on an M5:
+
+- **Any boundary width.** The ANE pads each row of a surface to 64 bytes. The
+  bridge used to size and fill surfaces as if it did not, so a width off the
+  32 grid failed at dispatch or came back shifted. It now reads the strides the
+  compiler reports. `set_input_bytes` and `get_output_bytes` take dense bytes
+  and add or drop the padding; for your own buffers, see `Model::input_layout`.
+- **`reduce_mean`**, and reductions in general. An output of width 1 is the
+  extreme case of the same bug.
+- **`exp`, `log`, `sqrt`, `sin`, `cos`, `atan`, `minimum` and `maximum`.**
 
 ## What a graph costs
 
@@ -112,7 +119,7 @@ including for everything after it, which now runs K wide. Measured on an
 11-op graph whose `1x1` emitted 200 rows: narrowed to 16, traffic fell
 28.2 MB → 10.1 MB and time 270 µs → 90 µs, bit-identical on the rows kept.
 
-**Slice before striding.** A strided *dense* convolution is pathologically
+**Slice before striding.** A strided _dense_ convolution is pathologically
 slow. The same graph, with the same output, took 215 µs at an effective
 45 GB/s when a `groups = 1` convolution strided over its input, and ~90 µs
 at ~104 GB/s when the input was sliced first and the convolution left
@@ -129,8 +136,9 @@ grouped convolution instead of several full-tensor ops.
 frame of it; a few hundred frames of a wide tensor cost a fraction of all
 of them.
 
-**Land widths on the 32 grid deliberately**, so no slice is needed later
-to realign them.
+**Land widths on the 32 grid** when you bind your own buffers. Any width
+works, but fp16 rows are padded to 32 elements, and a width already on the
+grid keeps the surface dense, with no strides to follow.
 
 What does not help:
 
@@ -149,7 +157,7 @@ What does not help:
 A dense `1x1` convolution over C channels is a `C × C` matmul applied at
 every position: `O(C²)` work for `O(C)` output. Past a few hundred
 channels it leaves the bandwidth regime. At C = 4096 the measured
-*traffic* rate fell to 21 GB/s while every other graph on the machine held
+_traffic_ rate fell to 21 GB/s while every other graph on the machine held
 ~117, and the weights were only 9% of the bytes moved — a falling byte
 rate with small weights is the signature of a graph that has stopped
 moving bytes and started doing arithmetic. The effective rate there is
@@ -163,7 +171,7 @@ convolution can address, since groups are contiguous.
 `[1, C/s, s, W]` moves the stride onto H. In NCHW that is the same
 offsets — a pure renaming, which the hardware agrees with and charges
 nothing for. A `1x1` convolution is applied independently at every height,
-so a strided subset becomes a *dense* convolution over `C/s` channels.
+so a strided subset becomes a _dense_ convolution over `C/s` channels.
 Reshaping back makes the other half of the factorization contiguous, so it
 is a grouped `1x1`.
 
@@ -191,8 +199,7 @@ ridge point and measures weight bandwidth rather than compute.
   it.
 - **Sweep wide enough to see the effect being fitted.** A dispatch floor
   fitted over 2048–8192 wide — where it is 20–35% of runtime against ±15%
-  noise — comes out negative. It is unmistakable once the sweep reaches
-  256.
+  noise — comes out negative. It is unmistakable once the sweep reaches 256.
 - **Make the probe measure the thing.** An elementwise-fusion probe built
   from scalar constants measures constant folding, and reports that
   everything fuses.

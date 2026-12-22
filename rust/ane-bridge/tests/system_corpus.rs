@@ -25,6 +25,7 @@
 
 #![allow(
     clippy::allow_attributes,
+    clippy::rest_pattern_accessible_field,
     clippy::allow_attributes_without_reason,
     clippy::unwrap_used,
     clippy::expect_used,
@@ -94,7 +95,7 @@
 
 use std::path::Path;
 
-use ane_bridge::{Dtype, Model, OpenOptions};
+use ane_bridge::{Dtype, Model, OpenOptions, QoS};
 
 /// Expected verdict for each candidate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -459,4 +460,36 @@ fn parser_survives_apple_shipped_mil() {
          or macOS version drift. Review the report above and update Expect:\n  {}",
         mismatches.join("\n  ")
     );
+}
+
+/// Vision's tracker has three procedures with the same inputs and different
+/// outputs. The framework numbers ports across the whole model, so sending
+/// 0, 1, 2… for each procedure could only ever run the first.
+#[test]
+fn every_procedure_runs() {
+    let bundle = Path::new(
+        "/System/Library/Frameworks/Vision.framework/Versions/A/Resources/vmtracker_model_v1_6.mlmodelc",
+    );
+    let (mil, weights) = (bundle.join("model.mil"), bundle.join("weights/weight.bin"));
+    if !mil.exists() || !weights.exists() {
+        println!("skipping: vmtracker is not on this macOS");
+        return;
+    }
+    let model = Model::open(&OpenOptions::new(mil, weights)).expect("open vmtracker");
+    let mut req = model.request().expect("request");
+    assert!(model.num_procedures() > 1, "expected several procedures");
+    for proc in 0..model.num_procedures() {
+        req.set_procedure_index(proc).expect("select");
+        for i in 0..model.num_inputs_for_procedure(proc) {
+            let input = vec![0_u8; model.input_nbytes_for_procedure(proc, i)];
+            req.set_input_bytes(i, &input).expect("set input");
+        }
+        req.run(QoS::Default).expect("run");
+        for i in 0..model.num_outputs_for_procedure(proc) {
+            let mut output = vec![0_u8; model.output_nbytes_for_procedure(proc, i)];
+            req.get_output_bytes(i, &mut output).expect("get output");
+        }
+        let past_end = model.num_outputs_for_procedure(proc);
+        assert!(req.get_output_bytes(past_end, &mut []).is_err());
+    }
 }

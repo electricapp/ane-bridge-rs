@@ -22,6 +22,7 @@ rustdoc-args   = ["--cfg", "docsrs"]
 ane-bridge-sys = { workspace = true }
 
 [dev-dependencies]
+ane-bridge-mil = { workspace = true }
 tempfile = "3.27.0"
 proptest = "1.11.0"
 # Used only by `examples/gpu_to_ane.rs` to drive Metal + IOSurface

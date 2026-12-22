@@ -690,6 +690,52 @@ fn e5rt_runner_drives_inference_async() {
     println!("drove ANE inference async via E5rtRunner; final output = {prev:?}");
 }
 
+/// A port keeps its last buffer without retaining it. Leaving a port out used to
+/// run the ANE on whatever that buffer's memory had become.
+#[test]
+fn e5rt_runner_requires_a_buffer_for_every_port() {
+    let dir = TempDir::new().expect("tempdir");
+    let Some(path) = build_fixture(dir.path()) else {
+        return;
+    };
+    let m = StateModel::open(&path).expect("open state model");
+    warm(&m);
+    let (x, y) = {
+        let ops = m.e5rt_operations();
+        (
+            ops[0].input_names()[0].clone(),
+            ops[0].output_names()[0].clone(),
+        )
+    };
+    let mut runner = m.e5rt_runner().expect("runner");
+    let input = m.alloc_buffer(256).expect("input buffer");
+    {
+        let output = m.alloc_buffer(256).expect("output buffer");
+        runner
+            .execute(&[(&x, &input)], &[(&y, &output)])
+            .expect("every port bound");
+    }
+    // `output` is gone, but the engine's port still points at it.
+    let other = m.alloc_buffer(256).expect("another buffer");
+    for (inputs, outputs) in [
+        (&[(x.as_str(), &input)][..], &[][..]),
+        (&[], &[(y.as_str(), &other)]),
+        (&[(x.as_str(), &input)], &[("no such port", &other)]),
+        (
+            &[(x.as_str(), &input)],
+            &[(y.as_str(), &other), (y.as_str(), &other)],
+        ),
+    ] {
+        let err = runner
+            .execute(inputs, outputs)
+            .expect_err("must be refused");
+        assert_eq!(err.status, ane_bridge::sys::AneStatus::InvalidArg);
+    }
+    runner
+        .execute(&[(&x, &input)], &[(&y, &other)])
+        .expect("a refused call leaves the runner usable");
+}
+
 /// The runner is gated on a warm runtime: before any predict there is no loaded
 /// operation, so building one is refused (not a crash).
 #[test]

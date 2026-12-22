@@ -79,9 +79,10 @@
 use std::time::Duration;
 
 use ane_bridge::{
-    Buffer, BufferAccess, Chain, ChainLink, OpenFileOptions, OpenFileOptionsEx, OpenOptionsEx,
-    PerfStats, SessionHint, SharedEvents, WeightEntry, cache_exists_for_hash, cache_purge_for_hash,
-    decompress_weights, device_info, num_client_connections, perf_counter_name, sys,
+    Buffer, BufferAccess, Chain, ChainLink, Model, OpenFileOptions, OpenFileOptionsEx,
+    OpenOptionsEx, PerfStats, SessionHint, SharedEvents, StateModel, WeightEntry,
+    cache_exists_for_hash, cache_purge_for_hash, decompress_weights, device_info,
+    num_client_connections, perf_counter_name, sys,
 };
 use proptest::prelude::*;
 
@@ -212,6 +213,33 @@ fn adopt_iosurface_rejects_null() {
     assert!(r.is_err());
 }
 
+/// `lock` hands out a slice of `nbytes`, so a surface smaller than that would
+/// let safe code read past its end.
+#[test]
+fn alias_larger_than_its_surface_is_refused() {
+    let buf = Buffer::new(4096).expect("allocate");
+    // SAFETY: the alias is never locked.
+    let refused = unsafe { buf.alias(1 << 30) }
+        .err()
+        .expect("must be refused");
+    assert_eq!(refused.status, sys::AneStatus::InvalidArg);
+}
+
+/// Foundation throws on these, and an Objective-C exception aborts a Rust
+/// process.
+#[test]
+fn malformed_paths_are_refused() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+    for path in [&b"/tmp/\xff\xfe.mlmodelc"[..], b"file:", b""] {
+        let path = OsStr::from_bytes(path);
+        let state = StateModel::open(path).expect_err("StateModel::open");
+        assert_eq!(state.status, sys::AneStatus::InvalidArg, "{path:?}");
+        let file = Model::open_file(&OpenFileOptions::new(path)).expect_err("open_file");
+        assert_eq!(file.status, sys::AneStatus::InvalidArg, "{path:?}");
+    }
+}
+
 #[test]
 fn large_prime_buffer_is_contiguous() {
     // A size > 16384 whose only odd factor leaves no power-of-two width: the
@@ -229,7 +257,7 @@ fn large_prime_buffer_is_contiguous() {
     })
     .expect("write");
     let mismatches = buf
-        .with_locked(BufferAccess::Read, |b| {
+        .with_read(|b| {
             b.iter()
                 .enumerate()
                 .filter(|(i, byte)| **byte != (i % 251) as u8)
@@ -245,9 +273,7 @@ fn write_nosync_roundtrip() {
     buf.with_locked(BufferAccess::WriteNoSync, |b| b.fill(0x5a))
         .expect("nosync write");
     let seen = buf
-        .with_locked(BufferAccess::Read, |b| {
-            (b.first().copied(), b.last().copied())
-        })
+        .with_read(|b| (b.first().copied(), b.last().copied()))
         .expect("read");
     assert_eq!(
         seen,

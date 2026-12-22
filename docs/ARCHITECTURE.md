@@ -145,25 +145,45 @@ How ane-bridge gets from "MIL text + weights" to "tensor out of the ANE."
 
 ## Model lifecycle
 
+`ane_model_open` is `ane_model_open_ex` with one weights file; every in-memory
+open takes these steps:
+
 ```
-ane_model_open(opts):
-    dlopen AppleNeuralEngine + look up the 5 private classes (once)
-    read MIL  → NSData
-    read wts  → NSData
-    descriptor   = +[_ANEInMemoryModelDescriptor modelWithMILText:weights:optionsPlist:]
-    in_memory    = +[_ANEInMemoryModel inMemoryModelWithDescriptor:]
-    hex_id       = -[in_memory hexStringIdentifier]
-    mkdir + write MIL + weights to NSTemporaryDirectory()/<hex_id>/...
-    -[in_memory compileWithQoS:options:error:]   ← invokes _ANECompiler
-    -[in_memory loadWithQoS:options:error:]      ← places weights on ANE
-    client       = +[_ANEClient new]
+ane_model_open_ex(opts):
+    dlopen AppleNeuralEngine + look up the private classes (once)
+    map the MIL and weights files; check every weight name
+    program = +[_ANEInMemoryModel inMemoryModelWithDescriptor:]
+    unless aned has the program cached:
+        take a file lock for this program, and check the cache again
+        clone MIL + weights into NSTemporaryDirectory()/<hex_id>/
+        -[program compileWithQoS:options:error:]   ← invokes _ANECompiler
+        delete that directory
+    -[program loadWithQoS:options:error:]          ← places weights on ANE
+    parse modelAttributes into one Procedure per entry point
     return AneModel*
 ```
 
-The `hexStringIdentifier` write step is a quirk: even though the
-"in-memory" descriptor is used, `_ANECompiler` reads MIL and weights
-from disk under a path keyed by that hex ID. Missing file → compile
-fails with an opaque error.
+`hex_id` hashes the MIL text and the weights. Even though the "in-memory"
+descriptor is used, `_ANECompiler` reads its inputs from a directory named after
+it, and writes its outputs there. The lock keeps threads and processes that
+open the same program from sharing that directory, and lets all but the first
+reuse the compiled result.
+
+Weights are memory-mapped, so an open model costs address space rather than a
+second copy of them in memory.
+
+## Tensor layout
+
+`modelAttributes` gives each port's dimensions and its strides. The compiler
+pads rows to 64 bytes, so there are two sizes:
+
+- `nbytes` is the dense tensor, which `set_input_bytes` and `get_output_bytes`
+  copy in and out of the padded surface.
+- `layout.surface_nbytes` is what a bound buffer must hold, laid out by the
+  strides in `layout`.
+
+`parse_layout` checks that the strides nest, once, at open. The copy loops rely
+on that and check nothing.
 
 ## Buffer lifecycle
 
@@ -184,38 +204,39 @@ ane_buffer_release(buf):
 
 IOSurfaces are kernel-shared, so once the wrapper is handed to ANE the
 hardware can DMA directly to/from host memory. The `set_input_bytes`
-convenience path is a memcpy into a library-owned IOSurface.
+convenience path is a copy into a library-owned IOSurface.
 
 ## Request + async dispatch
 
+A request is a three-state machine, guarded by one mutex:
+
 ```
-ane_request_create(model):
-    queue    = dispatch_queue_create(... DISPATCH_QUEUE_SERIAL)
-    done_sem = dispatch_semaphore_create(0)
-    return AneRequest{model, queue, done_sem, ...}
-
-ane_request_submit(req, qos):
-    atomic CAS in_flight: 0 → 1, else return BUSY
-    build _ANERequest from current bindings
-    dispatch_async(req->queue, ^{
-        ok = -[client doEvaluateDirectWithModel:options:request:qos:error:]
-                (in_memory, @{}, req_obj, qos, &nserror)
-        store status
-        atomic_store(has_result, 1)
-        atomic_store(in_flight, 0)
-        dispatch_semaphore_signal(done_sem)
-        if callback: callback(req, status, user)
-    })
-    return OK
-
-ane_request_wait(req, timeout_ms):
-    dispatch_semaphore_wait(done_sem, t)
-    return last_status
+           begin              finish
+  IDLE ───────────▶ RUNNING ─────────▶ DONE
+                       ▲                 │
+                       └─────────────────┘
+                              begin
 ```
 
-The model is shared across requests; each request has its own serial
-queue so request A's worker thread cannot block request B's submission.
-ANE itself serializes hardware access internally.
+```
+submit(req):  begin, or return BUSY
+              build _ANERequest from the bindings
+              dispatch_async(req->queue, eval)
+run(req):     the same with dispatch_sync, which stays on the calling thread
+eval:         -[client doEvaluateDirectWithModel:options:request:qos:error:]
+              finish(status, message)      ← wakes wait()
+              call the completion callback, then the submission's own listener
+wait(req):    sleep until the state is not RUNNING; return the last status
+```
+
+Bindings can only change while the request is not RUNNING, because the engine
+reads and writes them by DMA until then. Outputs can only be read when it is
+DONE and the eval succeeded.
+
+Every eval and callback of a request runs on that request's serial queue, so
+two callbacks of one request never overlap. The model is shared across
+requests; each has its own queue, so one cannot block another's submission. ANE
+itself serializes hardware access internally.
 
 ## Error reporting
 
@@ -234,8 +255,9 @@ problem.
 ## Rust safety invariants
 
 - `Model` wraps `Arc<ModelInner>`; `Drop` calls `ane_model_close` (safe on any thread).
-- `Request` is `Send` but not `Sync`. The C `in_flight` atomic prevents concurrent submits with `BUSY`, but does not protect concurrent `wait` against the worker thread. Single-owner `&mut self` is the correct discipline.
-- `Buffer` is `Send` but not `Sync`. C-side lock count plus Rust `&mut self` borrow together ensure exclusive host access inside `with_locked`.
+- `Request` is `Send` but not `Sync`. The C side rejects a concurrent submit with `BUSY`, but bindings are only safe to change by a single owner, which `&mut self` enforces.
+- `Buffer` is `Send` but not `Sync`. The `&mut self` borrow ensures exclusive host access while it is locked. A read lock hands out `&[u8]`, a write lock `&mut [u8]`.
+- `E5rtRunner::execute` needs a buffer for every port on every call: a port keeps its last buffer without retaining it.
 - Every `unsafe impl Send/Sync` and every `unsafe { ... }` block carries a `// SAFETY:` comment.
 - The crate enables `clippy::pedantic + nursery + cargo`, `undocumented_unsafe_blocks = deny`, `multiple_unsafe_ops_per_block = deny`.
 

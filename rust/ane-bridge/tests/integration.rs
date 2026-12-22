@@ -75,10 +75,15 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use ane_bridge::{BufferAccess, Dtype, Model, OpenOptions, QoS, TensorSpec, sys};
+use ane_bridge::{
+    BufferAccess, Chain, ChainLink, Dtype, Model, OpenOptions, OpenOptionsEx, QoS, TensorSpec,
+    WeightEntry, sys,
+};
+use ane_bridge_mil::BlobWriter;
 use common::Fixture;
 
 const N_ELEM: usize = 64 * 16;
@@ -180,7 +185,7 @@ fn tensor_spec_nbytes_rank_zero_is_element_size() {
 }
 
 /// A spec whose product overflows `usize` on the C side (via the
-/// C `spec_nbytes`) must be rejected at `Model::open`, not silently
+/// C schema parser) must be rejected at `Model::open`, not silently
 /// accepted with a wrapped byte count.
 ///
 /// `Model::input` / `Model::output` return the framework-derived
@@ -302,15 +307,11 @@ fn round_trip_zero_copy() {
 
     let out_ref = req.output_buffer_mut(0).expect("output bound");
     let first = out_ref
-        .with_locked(BufferAccess::Read, |bytes| {
-            f32::from_le_bytes(bytes[0..4].try_into().unwrap())
-        })
+        .with_read(|bytes| f32::from_le_bytes(bytes[0..4].try_into().unwrap()))
         .unwrap();
     assert!(first.abs() < 1e-2);
     let eighth = out_ref
-        .with_locked(BufferAccess::Read, |bytes| {
-            f32::from_le_bytes(bytes[28..32].try_into().unwrap())
-        })
+        .with_read(|bytes| f32::from_le_bytes(bytes[28..32].try_into().unwrap()))
         .unwrap();
     assert!((eighth - 0.14).abs() < 1e-2, "got {eighth}");
 }
@@ -363,12 +364,11 @@ fn wait_with_zero_timeout_polls() {
 #[test]
 fn resubmit_without_intervening_wait_stays_balanced() {
     // Regression: submitting again after a completion but *before* calling
-    // wait() used to leave a stale `done_sem` count. The next timed wait()
+    // wait() used to leave a stale semaphore count. The next timed wait()
     // then consumed that stale signal and returned *before* the new eval
     // finished — so `is_done()` could still be false right after `wait`
-    // returned Ok. `ane_request_submit`/`run` now drain the semaphore on
-    // entry, keeping signal/consume balanced 1:1 per submission. Repeated
-    // to shake out the timing window.
+    // returned Ok. The request is now one locked state, with no count to get
+    // out of step. Repeated to shake out the timing window.
     let m = open_identity();
     let mut req = m.request().unwrap();
     let input = ramp(0.01);
@@ -398,7 +398,227 @@ fn resubmit_without_intervening_wait_stays_balanced() {
     }
 }
 
+// ---- Results are only ever those of a successful eval ----
+
+#[test]
+fn outputs_are_unreadable_until_an_eval_succeeds() {
+    let m = open_identity();
+    let mut req = m.request().unwrap();
+    let mut out = vec![0_u8; N_BYTES];
+    req.set_input_bytes(0, as_bytes(&ramp(0.01))).unwrap();
+    req.bind_output(0, m.output_buffer(0).unwrap()).unwrap();
+    let err = req.get_output_bytes(0, &mut out).unwrap_err();
+    assert_eq!(err.status, sys::AneStatus::NotDone, "never ran");
+
+    req.run(QoS::Default).unwrap();
+    req.get_output_bytes(0, &mut out).unwrap();
+
+    // An unloaded model fails every eval.
+    m.unload().unwrap();
+    let failed = req.run(QoS::Default).unwrap_err();
+    assert_eq!(failed.status, sys::AneStatus::Eval);
+    let err = req.get_output_bytes(0, &mut out).unwrap_err();
+    assert_eq!(err.status, sys::AneStatus::Eval, "stale bytes handed out");
+    assert_eq!(err.message, failed.message);
+}
+
+#[test]
+fn a_model_unloads_once() {
+    let m = open_identity();
+    m.unload().unwrap();
+    let err = m.unload().unwrap_err();
+    assert_eq!(err.status, sys::AneStatus::InvalidArg);
+}
+
+#[test]
+fn procedure_index_is_range_checked() {
+    let m = open_identity();
+    let mut req = m.request().unwrap();
+    for idx in [-1, 1, 7, i32::MAX] {
+        let err = req.set_procedure_index(idx).unwrap_err();
+        assert_eq!(err.status, sys::AneStatus::InvalidArg, "index {idx}");
+    }
+    assert_eq!(req.procedure_index(), 0);
+}
+
+// ---- Chains need an entitlement; without it they must fail cleanly ----
+
+#[test]
+fn chain_without_entitlement_is_unsupported() {
+    let m = open_identity();
+    let mut req = m.request().unwrap();
+    req.set_input_bytes(0, as_bytes(&ramp(0.01))).unwrap();
+    req.bind_output(0, m.output_buffer(0).unwrap()).unwrap();
+    let mut chain = Chain::new(vec![(req, ChainLink::default())]).unwrap();
+    // This used to throw an Objective-C exception, which aborts the process.
+    let err = chain.enqueue(QoS::Default).unwrap_err();
+    assert_eq!(err.status, sys::AneStatus::Unsupported);
+}
+
+#[test]
+fn chain_with_an_unbound_request_is_refused() {
+    let m = open_identity();
+    let req = m.request().unwrap();
+    let err = Chain::new(vec![(req, ChainLink::default())]).unwrap_err();
+    assert_eq!(err.status, sys::AneStatus::InvalidArg);
+}
+
+// ---- Extended open ----
+
+#[test]
+fn open_ex_explains_its_errors() {
+    let garbage = OpenOptionsEx::from_bytes(b"this is not MIL".to_vec());
+    let missing = OpenOptionsEx::from_path("/nonexistent/model.mil");
+    for (opts, status) in [
+        (garbage, sys::AneStatus::Compile),
+        (missing, sys::AneStatus::Io),
+    ] {
+        let err = Model::open_ex(&opts).unwrap_err();
+        assert_eq!(err.status, status);
+        assert!(!err.message.is_empty(), "{status:?} has no message");
+    }
+}
+
+/// Blobs are found by the path the MIL names, so two files that share a name
+/// in different folders are different weights.
+#[test]
+fn weights_may_live_in_subfolders() {
+    let blob = |value: f32| {
+        let mut w = BlobWriter::new();
+        w.write_fp16(&[value]);
+        w.finish()
+    };
+    let konst = |name: &str, path: &str| {
+        format!(
+            r#"tensor<fp16, [1, 1, 1, 1]> {name} = const()[name = string("{name}"), val = tensor<fp16, [1, 1, 1, 1]>(BLOBFILE(path = string("{path}"), offset = uint64(64)))];"#
+        )
+    };
+    let (enc, dec) = ("@model_path/enc/weight.bin", "@model_path/dec/weight.bin");
+    let mil = format!(
+        r#"program(1.3)
+[buildInfo = dict<string, string>({{{{"coremlc-component-MIL", "3510.2.1"}}, {{"coremlc-version", "3505.4.1"}}, {{"ane-bridge-test", "{}"}}}})]
+{{
+    func main<ios18>(tensor<fp16, [1, 1, 1, 32]> x) {{
+        {}
+        {}
+        tensor<fp16, [1, 1, 1, 32]> h = mul(x = x, y = a)[name = string("h")];
+        tensor<fp16, [1, 1, 1, 32]> y = sub(x = h, y = b)[name = string("y")];
+    }} -> (y);
+}}
+"#,
+        common::unique_token(),
+        konst("a", enc),
+        konst("b", dec),
+    );
+    let opts = OpenOptionsEx::from_bytes(mil.into_bytes())
+        .weight(WeightEntry::from_bytes(enc, blob(4.0)))
+        .weight(WeightEntry::from_bytes(dec, blob(1.0)));
+    let m = Model::open_ex(&opts).unwrap();
+    let mut req = m.request().unwrap();
+    let ones: Vec<u8> = [0x3c00_u16; 32]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    req.set_input_bytes(0, &ones).unwrap();
+    req.run(QoS::Default).unwrap();
+    let mut out = [0_u8; 64];
+    req.get_output_bytes(0, &mut out).unwrap();
+    assert_eq!(
+        u16::from_le_bytes([out[0], out[1]]),
+        0x4200,
+        "1 * 4 - 1 = 3"
+    );
+}
+
+#[test]
+fn weight_names_must_stay_under_the_model_path() {
+    let open = |names: &[&str]| {
+        let weights = names
+            .iter()
+            .map(|&n| WeightEntry::from_bytes(n, vec![0; 64]))
+            .collect();
+        Model::open_ex(&OpenOptionsEx::from_bytes(b"x".to_vec()).weights(weights)).unwrap_err()
+    };
+    let twice = "@model_path/weights/a.bin";
+    for names in [
+        &["weight.bin"][..],
+        &["@model_path/"],
+        &["@model_path/../../escape.bin"],
+        &["@model_path/weights//a.bin"],
+        &[twice, twice],
+    ] {
+        assert_eq!(open(names).status, sys::AneStatus::InvalidArg, "{names:?}");
+    }
+}
+
 // ---- Completion callback ----
+
+/// `submit_async` used to install its own callback over the user's.
+#[test]
+fn submit_async_keeps_the_user_callback() {
+    let m = open_identity();
+    let mut req = m.request().unwrap();
+    req.set_input_bytes(0, as_bytes(&ramp(0.01))).unwrap();
+    let count = Arc::new(AtomicU32::new(0));
+    let seen = count.clone();
+    req.on_complete(move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+    })
+    .unwrap();
+    block_on(req.submit_async(QoS::Default).unwrap()).unwrap();
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        1,
+        "fires before the await ends"
+    );
+    req.run(QoS::Default).unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+}
+
+/// An executor thread must not sit through somebody's slow callback.
+#[test]
+fn submit_async_does_not_wait_for_a_running_callback() {
+    let m = open_identity();
+    let mut req = m.request().unwrap();
+    req.set_input_bytes(0, as_bytes(&ramp(0.01))).unwrap();
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    req.on_complete(move |_| assert!(gate.recv().is_err()))
+        .unwrap();
+    req.submit(QoS::Default).unwrap();
+    req.wait(-1).unwrap();
+    // The callback is now blocked until `release` is dropped: if this submit
+    // waited for it, the test would hang.
+    drop(req.submit_async(QoS::Default).unwrap());
+    drop(release);
+    req.wait(-1).unwrap();
+}
+
+/// `run` fires the callback on the calling thread, and could do so while the
+/// previous submission's callback was still on its worker thread: two `&mut`
+/// to one closure.
+#[test]
+fn callbacks_of_one_request_never_overlap() {
+    let m = open_identity();
+    let mut req = m.request().unwrap();
+    req.set_input_bytes(0, as_bytes(&ramp(0.01))).unwrap();
+    let running = Arc::new(AtomicU32::new(0));
+    let overlaps = Arc::new(AtomicU32::new(0));
+    let (running_cb, overlaps_cb) = (running, overlaps.clone());
+    req.on_complete(move |_| {
+        if running_cb.fetch_add(1, Ordering::SeqCst) != 0 {
+            overlaps_cb.fetch_add(1, Ordering::SeqCst);
+        }
+        thread::sleep(std::time::Duration::from_millis(20));
+        running_cb.fetch_sub(1, Ordering::SeqCst);
+    })
+    .unwrap();
+    for _ in 0..5 {
+        req.submit(QoS::Default).unwrap();
+        req.wait(-1).unwrap();
+        req.run(QoS::Default).unwrap();
+    }
+    assert_eq!(overlaps.load(Ordering::SeqCst), 0);
+}
 
 #[test]
 fn completion_callback_fires_on_success() {
@@ -440,7 +660,7 @@ fn last_error_is_empty_on_success() {
     let mut req = m.request().unwrap();
     req.set_input_bytes(0, as_bytes(&ramp(0.01))).unwrap();
     req.run(QoS::Default).unwrap();
-    assert!(req.last_error().is_empty());
+    assert_eq!(req.last_error(), "");
 }
 
 // ---- Async / Future ----

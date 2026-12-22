@@ -282,6 +282,38 @@ fn dim_as_string_rejected() {
 }
 
 // ----------------------------------------------------------------
+// Strides: the copy loops trust them, so any that would put an element
+// outside the surface must be rejected here.
+// ----------------------------------------------------------------
+
+fn run_strides(row: i64, plane: i64, depth: i64, batch: i64) -> AneStatus {
+    // SAFETY: pure value-in, status-out FFI.
+    unsafe { sys::_ane_internal_fuzz_strides(row, plane, depth, batch) }
+}
+
+#[test]
+fn strides_must_nest() {
+    // The entry is fp32 [1, 64, 1, 16]: 64-byte rows, 64 planes.
+    assert_eq!(run_strides(64, 64, 4096, 4096), AneStatus::Ok, "dense");
+    assert_eq!(run_strides(128, 256, 16384, 32768), AneStatus::Ok, "padded");
+    for (row, plane, depth, batch) in [
+        (63, 64, 4096, 4096),           // rows overlap
+        (128, 64, 4096, 4096),          // planes overlap
+        (64, 64, 4095, 4096),           // depth slices overlap
+        (64, 64, 4096, 4095),           // batches overlap
+        (0, 64, 4096, 4096),            // missing
+        (64, -64, 4096, 4096),          // negative
+        (64, i64::MAX, 4096, i64::MAX), // 64 planes overflow
+    ] {
+        assert_eq!(
+            run_strides(row, plane, depth, batch),
+            AneStatus::Internal,
+            "row={row} plane={plane} depth={depth} batch={batch}"
+        );
+    }
+}
+
+// ----------------------------------------------------------------
 // Property-based: random AneFuzzCase, parser must never crash or
 // return a status outside its declared set.
 // ----------------------------------------------------------------
@@ -637,7 +669,7 @@ fn huge_name_lengths_accepted_or_cleanly_rejected() {
 }
 
 /// Two-entry list with one good + one bad entry: the parser must
-/// fail the whole list (no partial accept), and the `OwnedSpec` for
+/// fail the whole list (no partial accept), and the `Port` for
 /// the good entry must NOT leak when the bad entry trips the loop.
 /// (Leak detection is via heap-guard CI; here we just assert
 /// rejection.)

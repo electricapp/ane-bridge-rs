@@ -67,6 +67,20 @@ const SENTINEL: u32 = 0xDEAD_BEEF;
 /// The only format version Apple's files use.
 const VERSION: u32 = 2;
 
+/// Round to fp16, keeping infinities and NaN.
+///
+/// # Panics
+/// Panics if a finite `value` is too large: it would silently become infinite.
+fn to_fp16(value: f32) -> f16 {
+    let rounded = f16::from_f32(value);
+    assert!(
+        rounded.is_finite() || !value.is_finite(),
+        "{value} is too large for fp16, whose largest value is {}",
+        f16::MAX
+    );
+    rounded
+}
+
 /// A buffer length as the `u64` the file format stores offsets in.
 ///
 /// A file this writer built is in memory first, so a length that does not fit
@@ -138,10 +152,13 @@ impl BlobWriter {
     }
 
     /// Append an fp16 tensor, converting from `f32`.
+    ///
+    /// # Panics
+    /// Panics if a finite element is too large for fp16.
     pub fn write_fp16(&mut self, values: &[f32]) -> BlobOffset {
         let mut payload = Vec::with_capacity(values.len().saturating_mul(2));
         for &v in values {
-            payload.extend_from_slice(&f16::from_f32(v).to_bits().to_le_bytes());
+            payload.extend_from_slice(&to_fp16(v).to_bits().to_le_bytes());
         }
         self.write_raw(BlobDtype::Fp16, &payload)
     }
@@ -177,11 +194,6 @@ impl BlobWriter {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::inline_modules,
-    reason = "these tests check the private record layout, which only a module \
-              inside the file can reach"
-)]
 mod tests {
     #![allow(
         clippy::unwrap_used,
@@ -305,6 +317,16 @@ mod tests {
             let (sentinel, ..) = record_at(&bytes, record);
             assert_eq!(sentinel, SENTINEL, "record at {record:?} starts with it");
         }
+    }
+
+    /// An f32 beyond fp16's range must not turn into infinity unnoticed, while
+    /// an infinity that was asked for, as in an attention mask, is kept.
+    #[test]
+    fn fp16_range_is_checked() {
+        assert_eq!(to_fp16(65504.0), f16::MAX);
+        assert_eq!(to_fp16(f32::NEG_INFINITY), f16::NEG_INFINITY);
+        let refused = std::panic::catch_unwind(|| to_fp16(1e6));
+        assert!(refused.is_err(), "1e6 does not fit in fp16");
     }
 
     /// Payload bytes must round-trip exactly at the advertised offset.

@@ -133,10 +133,15 @@ req.run(QoS::Default)?;
 
 // Read back via the request's view of the bound buffer
 let out_ref = req.output_buffer_mut(0).expect("bound + done");
-out_ref.with_locked(ane_bridge::BufferAccess::Read, |bytes| {
+out_ref.with_read(|bytes| {
     // ... consume bytes ...
 })?;
 ```
+
+The ANE pads each row to 64 bytes. When a row is not already a multiple of
+that — an fp16 width off the 32 grid, say — the buffer is larger than the
+tensor, and you place each row by the strides in `Model::input_layout` /
+`output_layout`. `set_input_bytes` and `get_output_bytes` do this for you.
 
 ### Resident state (MLState)
 
@@ -250,46 +255,47 @@ sources via the `cc` crate.
 
 ## API surface
 
-| C call                                   | Rust                                                            |
-| ---------------------------------------- | --------------------------------------------------------------- |
-| `ane_model_open`                         | `Model::open`                                                   |
-| `ane_model_close`                        | `Drop` on `Model` (`Arc`)                                       |
-| `ane_model_{input,output}_spec/_nbytes`  | `Model::input(idx)`, `Model::output(idx)` → `TensorSpec`        |
-| `ane_buffer_create*`                     | `Model::buffer`, `Model::input_buffer`, `Model::output_buffer`  |
-| `ane_buffer_lock`/`unlock`               | `Buffer::lock` (RAII guard) or `Buffer::with_locked` (closure)  |
-| `ane_request_create`                     | `Model::request`                                                |
-| `ane_request_bind_input/output`          | `Request::bind_input/output` (take `Buffer` by value)           |
-| —                                        | `Request::input_buffer_mut` / `output_buffer_mut`               |
-| `ane_model_num_states`/`state_spec/_nbytes` | `Model::num_states`, `Model::state(idx)`, `Model::state_nbytes` |
-| `ane_buffer_create_for_state`            | `Model::state_buffer`                                          |
-| `ane_request_bind_state`                 | `Request::bind_state` (take `Buffer` by value)                 |
-| `ane_request_set/get_*_bytes`            | `Request::set_input_bytes`, `get_output_bytes`                  |
-| `ane_request_submit` / `wait` / `run`    | `Request::submit` / `wait` / `run`                              |
-| `ane_request_submit` + async glue        | `Request::submit_async` → `impl Future<Output=Result<()>>`      |
-| `ane_request_set_completion`             | `Request::on_complete(FnMut+Send+'static)` / `clear_completion` |
-| `ane_request_last_error`                 | `Request::last_error`                                           |
-| `ane_model_open_ex`                      | `Model::open_ex(&OpenOptionsEx)`                                |
-| `ane_model_open_file{,_ex}`              | `Model::open_file{,_ex}`                                        |
-| `ane_model_open_realtime{,_ex}`          | `Model::open_realtime{,_ex}`                                    |
-| `ane_realtime_task_{begin,end}`          | `realtime_task_{begin,end}()`                                   |
-| `ane_model_num_procedures`               | `Model::num_procedures`                                         |
-| `ane_model_*_for_procedure`              | `Model::*_for_procedure`                                        |
-| `ane_request_set_procedure_index`        | `Request::set_procedure_index`                                  |
-| `ane_request_set_weights`                | `Request::set_weights`                                          |
-| `ane_perf_stats_*` + `*_perf_stats_mask` | `PerfStats`, `Model::set_perf_stats_mask`                       |
-| `ane_request_set_perf_stats`             | `Request::set_perf_stats`                                       |
-| `ane_shared_events_*`                    | `SharedEvents`                                                  |
-| `ane_request_set_shared_events`          | `Request::set_shared_events`                                    |
-| `ane_buffer_iosurface_ref`               | `Buffer::iosurface_ref`                                         |
-| `ane_buffer_adopt_iosurface`             | `Buffer::adopt_iosurface` (unsafe)                              |
-| `ane_chain_{create,prepare,enqueue}`     | `Chain::{new,prepare,enqueue}`                                  |
-| `ane_model_queue_depth` / `in_flight`    | `Model::queue_depth` / `in_flight`                              |
-| `ane_model_program_id` / `weights_hash`  | `Model::program_id` / `weights_hash`                            |
-| `ane_cache_{exists,purge}_for_hash`      | `cache_{exists,purge}_for_hash`                                 |
-| `ane_device_info`                        | `device_info()`                                                 |
-| `ane_session_hint_*`                     | `SessionHint`, `Model::apply_session_hint`                      |
-| `ane_model_new_instance`                 | `Model::new_instance`                                           |
-| `ane_decompress_weights`                 | `decompress_weights`                                            |
+| C call                                      | Rust                                                                       |
+| ------------------------------------------- | -------------------------------------------------------------------------- |
+| `ane_model_open`                            | `Model::open`                                                              |
+| `ane_model_close`                           | `Drop` on `Model` (`Arc`)                                                  |
+| `ane_model_{input,output}_spec/_nbytes`     | `Model::input(idx)`, `Model::output(idx)` → `TensorSpec`                   |
+| `AneTensorSpec.layout`                      | `Model::input_layout(idx)`, `Model::output_layout(idx)` → `TensorLayout`   |
+| `ane_buffer_create*`                        | `Model::buffer`, `Model::input_buffer`, `Model::output_buffer`             |
+| `ane_buffer_lock`/`unlock`                  | `Buffer::lock` / `with_locked` to write, `lock_read` / `with_read` to read |
+| `ane_request_create`                        | `Model::request`                                                           |
+| `ane_request_bind_input/output`             | `Request::bind_input/output` (take `Buffer` by value)                      |
+| —                                           | `Request::input_buffer_mut` / `output_buffer_mut`                          |
+| `ane_model_num_states`/`state_spec/_nbytes` | `Model::num_states`, `Model::state(idx)`, `Model::state_nbytes`            |
+| `ane_buffer_create_for_state`               | `Model::state_buffer`                                                      |
+| `ane_request_bind_state`                    | `Request::bind_state` (take `Buffer` by value)                             |
+| `ane_request_set/get_*_bytes`               | `Request::set_input_bytes`, `get_output_bytes`                             |
+| `ane_request_submit` / `wait` / `run`       | `Request::submit` / `wait` / `run`                                         |
+| `ane_request_submit_notify`                 | `Request::submit_async` → `impl Future<Output=Result<()>>`                 |
+| `ane_request_set_completion`                | `Request::on_complete(FnMut+Send+'static)` / `clear_completion`            |
+| `ane_request_last_error`                    | `Request::last_error`                                                      |
+| `ane_model_open_ex`                         | `Model::open_ex(&OpenOptionsEx)`                                           |
+| `ane_model_open_file{,_ex}`                 | `Model::open_file{,_ex}`                                                   |
+| `ane_model_open_realtime{,_ex}`             | `Model::open_realtime{,_ex}`                                               |
+| `ane_realtime_task_{begin,end}`             | `realtime_task_{begin,end}()`                                              |
+| `ane_model_num_procedures`                  | `Model::num_procedures`                                                    |
+| `ane_model_*_for_procedure`                 | `Model::*_for_procedure`                                                   |
+| `ane_request_set_procedure_index`           | `Request::set_procedure_index`                                             |
+| `ane_request_set_weights`                   | `Request::set_weights`                                                     |
+| `ane_perf_stats_*` + `*_perf_stats_mask`    | `PerfStats`, `Model::set_perf_stats_mask`                                  |
+| `ane_request_set_perf_stats`                | `Request::set_perf_stats`                                                  |
+| `ane_shared_events_*`                       | `SharedEvents`                                                             |
+| `ane_request_set_shared_events`             | `Request::set_shared_events`                                               |
+| `ane_buffer_iosurface_ref`                  | `Buffer::iosurface_ref`                                                    |
+| `ane_buffer_adopt_iosurface`                | `Buffer::adopt_iosurface` (unsafe)                                         |
+| `ane_chain_{create,prepare,enqueue}`        | `Chain::{new,prepare,enqueue}`                                             |
+| `ane_model_queue_depth` / `in_flight`       | `Model::queue_depth` / `in_flight`                                         |
+| `ane_model_program_id` / `weights_hash`     | `Model::program_id` / `weights_hash`                                       |
+| `ane_cache_{exists,purge}_for_hash`         | `cache_{exists,purge}_for_hash`                                            |
+| `ane_device_info`                           | `device_info()`                                                            |
+| `ane_session_hint_*`                        | `SessionHint`, `Model::apply_session_hint`                                 |
+| `ane_model_new_instance`                    | `Model::new_instance`                                                      |
+| `ane_decompress_weights`                    | `decompress_weights`                                                       |
 
 ## Threading model
 
@@ -301,7 +307,8 @@ sources via the `cc` crate.
 
 - Uses Apple's **private** `AppleNeuralEngine.framework`.
 - MIL text is the input contract. No converter shipped — use `coremltools`, `ane-bridge-mil`, or write MIL directly.
-- The framework accepts less MIL than MIL describes, and one violation returns wrong data silently. `ane-bridge-mil` refuses to emit those graphs; writing the text by hand means reading [docs/MIL-CONSTRAINTS.md](docs/MIL-CONSTRAINTS.md) first.
+- The framework accepts less MIL than MIL describes. `ane-bridge-mil` refuses to emit graphs it rejects; writing the text by hand means reading [docs/MIL-CONSTRAINTS.md](docs/MIL-CONSTRAINTS.md) first.
+- MIL and weights files are memory-mapped. Do not modify them while `Model::open` is running.
 - Weight references resolve against the `NSDictionary` passed at open — one entry per named blob.
 
 ## Writing MIL
@@ -319,10 +326,9 @@ let y = g.conv(&x, &taps, None, ConvOpts::decimating_fir(8, 1, 1));
 let (mil, weights) = g.save("build/fir", &[&y])?;
 ```
 
-The shapes are what make the builder able to reject a graph the hardware
-mishandles: a boundary width off the 32 grid, a kernel wider than 15, fp32
-arithmetic, a strided dense convolution, an op no output can reach. The first
-of those is otherwise silent — it runs and returns mis-strided rows.
+The shapes and types are what make the builder able to reject a graph the
+hardware mishandles: a kernel wider than 15, fp32 arithmetic, a strided dense
+convolution, an op no output can reach.
 
 Because ops on this hardware do not fuse, `Graph::traffic()` counts the bytes a
 program moves straight from the program text, which prices two formulations
