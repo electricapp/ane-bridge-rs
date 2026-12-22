@@ -1,13 +1,13 @@
 # /// script
 # requires-python = ">=3.11,<3.14"
 # dependencies = [
-#     "torch==2.14.0",
-#     "mlx==0.32.2 ; sys_platform == 'darwin' and platform_machine == 'arm64'",
+#     "torch==2.15.0",
+#     "mlx==0.32.5 ; sys_platform == 'darwin' and platform_machine == 'arm64'",
 #     "coremltools==9.0 ; sys_platform == 'darwin'",
 #     "numpy==2.4.6 ; python_full_version < '3.12'",
-#     "numpy==2.5.3 ; python_full_version >= '3.12'",
+#     "numpy==2.5.5 ; python_full_version >= '3.12'",
 #     "rich==15.0.0",
-#     "typer==0.27.2",
+#     "typer==0.29.3",
 # ]
 # ///
 """

@@ -1,15 +1,15 @@
 # /// script
-# requires-python = ">=3.11,<3.13"
+# requires-python = ">=3.11,<3.14"
 # dependencies = [
 #     "coremltools==9.0",
-#     "numpy<2",
+#     "numpy>=2",
 #     "typer>=0.12",
 #     "rich>=13",
 # ]
 # ///
 #
-# NOTE: pinned to <3.13 — coremltools 9.0 ships its native `libmilstoragepython`
-# (the MIL weight BlobWriter) only for CPython 3.11/3.12. On 3.13+ uv would pick
+# NOTE: pinned to <3.14 — coremltools 9.0 ships its native `libmilstoragepython`
+# (the MIL weight BlobWriter) only for CPython 3.11 to 3.13. On 3.14+ uv would pick
 # an interpreter with no matching wheel and conversion dies with
 # "RuntimeError: BlobWriter not loaded".
 """Build a tiny ANE-eligible `.mlmodelc` aned can load by URL.

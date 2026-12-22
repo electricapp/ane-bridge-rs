@@ -1,8 +1,8 @@
 # /// script
-# requires-python = "==3.11.*"
+# requires-python = ">=3.11,<3.14"
 # dependencies = [
-#     "coremltools==8.1",
-#     "numpy<2",
+#     "coremltools==9.0",
+#     "numpy==2.4.6",
 # ]
 # ///
 """Predict on ANE, then COPY the compiled .mlmodelc out of the temp dir to a

@@ -1,15 +1,15 @@
 # /// script
-# requires-python = ">=3.11,<3.13"
+# requires-python = ">=3.11,<3.14"
 # dependencies = [
 #     "coremltools==9.0",
-#     "numpy<2",
+#     "numpy>=2",
 #     "typer>=0.12",
 #     "rich>=13",
 # ]
 # ///
 #
-# NOTE: pinned to <3.13 — coremltools 9.0 ships its native BlobWriter only for
-# CPython 3.11/3.12 (see make_cache_fixture.py).
+# NOTE: pinned to <3.14 — coremltools 9.0 ships its native BlobWriter only for
+# CPython 3.11 to 3.13 (see make_cache_fixture.py).
 """Validate ANE-resident stateful inference (KV-cache-style) with no entitlement.
 
 The thesis behind the Espresso/MLE5Engine path: a model's *state* (e.g. a KV

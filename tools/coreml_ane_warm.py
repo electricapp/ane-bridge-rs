@@ -1,9 +1,9 @@
 # /// script
-# requires-python = "==3.11.*"
+# requires-python = ">=3.11,<3.14"
 # dependencies = [
-#     "coremltools==8.1",
-#     "numpy<2",
-#     "torch==2.4.1",
+#     "coremltools==9.0",
+#     "numpy==2.4.6",
+#     "torch==2.15.0",
 # ]
 # ///
 """Build a tiny identity Core ML model matching the bridge identity fixture
