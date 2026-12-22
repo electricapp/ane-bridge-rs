@@ -6,6 +6,8 @@ updates:
     directory: "/rust"
     schedule:
       interval: daily
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 99
     commit-message:
       prefix: "deps(rust)"
@@ -21,6 +23,8 @@ updates:
     directory: "/"
     schedule:
       interval: daily
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 99
     commit-message:
       prefix: "deps(actions)"
